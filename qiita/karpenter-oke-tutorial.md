@@ -981,6 +981,13 @@ OCI コンソールの **Compute → インスタンス**一覧に、Karpenter �
 
 ## 参考リンク
 
+### 登壇動画・スライド（Ochacafe）
+
+本記事の内容は、Ochacafe での登壇「**OKE の進化 ～ Oracle Cloud Infrastructure Kubernetes Engine の現在地 ～**」で扱ったデモをもとにしています。
+
+- [登壇動画（Karpenter パートは 51:00 から）](https://youtu.be/7GGvVSpc8uw?t=3060)
+- [登壇スライド（Karpenter パートは 74 ページ目から）](https://speakerdeck.com/oracle4engineer/oke-no-shinka-oracle-cloud-infrastructure-kubernetes-engine-no-genzaichi?slide=74)
+
 ### Oracle 公式ドキュメント（日本語）
 
 - [Karpenter Provider for OCI (KPO) の使用](https://docs.oracle.com/ja-jp/iaas/Content/ContEng/Tasks/conteng-kpo.htm)
@@ -993,6 +1000,7 @@ OCI コンソールの **Compute → インスタンス**一覧に、Karpenter �
 - [Karpenter 公式サイト](https://karpenter.sh/)
 - [Disruption（Consolidation / Drift / Expiration）](https://karpenter.sh/docs/concepts/disruption/)
 - [NodePool の概念](https://karpenter.sh/docs/concepts/nodepools/)
+
 ### GitHub
 
 - [oracle/karpenter-provider-oci](https://github.com/oracle/karpenter-provider-oci)
