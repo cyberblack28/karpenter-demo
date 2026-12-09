@@ -981,9 +981,9 @@ OCI コンソールの **Compute → インスタンス**一覧に、Karpenter �
 
 ## 参考リンク
 
-### 登壇動画・スライド（Ochacafe）
+### 登壇動画・スライド（Oracle Cloud Hangout Cafe）
 
-本記事の内容は、Ochacafe での登壇「**OKE の進化 ～ Oracle Cloud Infrastructure Kubernetes Engine の現在地 ～**」で扱ったデモをもとにしています。
+本記事の内容は、Oracle Cloud Hangout Cafe での登壇「**OKE の進化 ～ Oracle Cloud Infrastructure Kubernetes Engine の現在地 ～**」で扱ったデモをもとにしています。
 
 - [登壇動画（Karpenter パートは 51:00 から）](https://youtu.be/7GGvVSpc8uw?t=3060)
 - [登壇スライド（Karpenter パートは 74 ページ目から）](https://speakerdeck.com/oracle4engineer/oke-no-shinka-oracle-cloud-infrastructure-kubernetes-engine-no-genzaichi?slide=74)
