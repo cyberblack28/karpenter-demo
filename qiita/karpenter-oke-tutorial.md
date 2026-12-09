@@ -55,9 +55,11 @@ flowchart LR
 
 # 1. Karpenter とは
 
-Karpenter（カーペンター）は Kubernetes 向けの **ノードオートスケーラー**（ノードを自動で増減させる仕組み）です。CNCF プロジェクトで、もともと AWS で生まれましたが、現在は各クラウド向けのプロバイダー実装が提供されています。
+Karpenter（カーペンター）は、ワークロードの要求に応じて Kubernetes ノードを動的に起動・削除する、**ノードオートスケーラー／ライフサイクル管理基盤**です。
 
-OCI 向けが **Karpenter Provider for OCI（KPO）** です。
+スケジュールできない Pod の **CPU・メモリ、Zone、Affinity、Toleration** などの条件を評価し、要件に合うノードを直接プロビジョニングします。
+
+**AWS が 2021 年に開発・OSS 化**し、現在はベンダー中立の **Kubernetes SIG Autoscaling** のもとで開発されています。複数クラウド向けの実装（プロバイダー）が提供されており、OCI 向けが **Karpenter Provider for OCI（KPO）** です。KPO は **Oracle が提供およびサポート**しています。
 
 ## 1-1. Cluster Autoscaler との違い
 
@@ -71,6 +73,17 @@ Kubernetes には従来から **Cluster Autoscaler（CA）** というノード�
 | --- | --- |
 | **Cluster Autoscaler** | 「**既存のノードグループの台数を増減する**」仕組み |
 | **Karpenter** | 「**Pod の要件に合うノードを動的に設計・作成し、ライフサイクルまで管理する**」仕組み |
+
+まず要点だけ掴むなら、この 4 行で十分です。
+
+| 観点 | Cluster Autoscaler | Karpenter |
+| --- | --- | --- |
+| **ノード構成** | 事前定義したプールを増減 | 必要なノードを都度作成 |
+| **スケール単位** | ノードプール単位 | インスタンス単位 |
+| **起動の速さ** | 遅め（プール経由） | 速い（直接起動） |
+| **余剰の削除** | 削除のみ | **削除＋統合＋小型化**（Consolidation） |
+
+もう少し踏み込むと、以下のようになります。
 
 | 観点 | Cluster Autoscaler | Karpenter |
 | --- | --- | --- |
@@ -111,6 +124,9 @@ Karpenter が**継続的にクラスタを監視し、「今のノード構成�
 
 3 パターンあります。
 
+<!-- ▼画像①：PowerPoint「karpenter.pptx」スライド5（Consolidation における3つのパターン）を
+     画像エクスポートし、Qiita エディタにドラッグ＆ドロップしてここに挿入 -->
+
 **① 空のノードを削除**
 
 ```
@@ -143,12 +159,27 @@ Pod がゼロという意味ではなく、**中断コストがゼロの Pod し
 
 動作は NodePool の `disruption` で制御します。
 
-| `consolidationPolicy` | ① 空ノード削除 | ② 統合 | ③ 小型化 |
-| --- | --- | --- | --- |
-| `WhenEmpty` | ✅ | ❌ | ❌ |
-| `WhenEmptyOrUnderutilized` | ✅ | ✅ | ✅ |
+軸は「**コスト削減**」と「**Pod の中断**」のトレードオフです。下にいくほど安くなり、下にいくほど Pod が止まります。
 
-本記事では変化が見えやすい `WhenEmptyOrUnderutilized` を使います。
+| `consolidationPolicy` | 対象にするノード | ① 空ノード削除 | ② 統合 | ③ 小型化 |
+| --- | --- | --- | --- | --- |
+| `WhenEmpty` | **空のノードのみ** | ✅ | ❌ | ❌ |
+| `Balanced` | **削減効果 > 中断コスト** のノード | ✅ | ⭕ | ⭕ |
+| `WhenEmptyOrUnderutilized` | **コストを下げられるノードすべて** | ✅ | ✅ | ✅ |
+
+- **`WhenEmpty`** … 最も保守的。中断コストがゼロの Pod しか追い出しません
+- **`Balanced`** … 中間。空・明らかに余ったノードは消しますが、**割に合わない入れ替えはしません**
+- **`WhenEmptyOrUnderutilized`** … 最安を狙う設定。相応の Pod 中断を受け入れます
+
+本記事では変化が見えやすい `WhenEmptyOrUnderutilized` を使いますが、**本番では `Balanced` が現実的な落としどころ**になります。
+
+:::note info
+`Balanced` は比較的新しい選択肢です。お使いの KPO で使えるかは、クラスタに直接聞くのが確実です。
+
+```bash
+kubectl explain nodepool.spec.disruption.consolidationPolicy
+```
+:::
 
 :::note alert
 ②③では Pod の退避（drain）が発生し、**Pod は別ノードで起動し直します**（IP も変わります）。本番環境では、停止させたくないワークロードを `PodDisruptionBudget` や `karpenter.sh/do-not-disrupt: "true"` アノテーションで保護してください。
@@ -176,6 +207,17 @@ karpenter コントローラー Pod  ← 実行者
 :::note info
 **OCINodeClass / NodePool はどの Namespace にも属しません**（クラスタスコープ）。`-n` を付けても無視されます。実体として動く Pod は `karpenter` Namespace のコントローラーだけです。
 :::
+
+## 1-5. 全体の構成
+
+このチュートリアルで作る構成です。**既存ノードプール**（karpenter コントローラーを動かす土台）と、**Karpenter が動的に作るノード**が併存する形になります。
+
+<!-- ▼画像②：PowerPoint「karpenter.pptx」スライド6（KPO デモ概要）を
+     画像エクスポートし、Qiita エディタにドラッグ＆ドロップしてここに挿入 -->
+
+- `karpenter` Namespace に **Karpenter Controller** が動く（既存ノードプール上）
+- `default` Namespace のアプリ Pod が増えると、**Karpenter 管理ノード**が追加される
+- Pod を 0 にスケールすると、Karpenter 管理ノードは自動削除される
 
 ---
 
@@ -957,11 +999,23 @@ OCI コンソールの **Compute → インスタンス**一覧に、Karpenter �
 
 ## 参考リンク
 
-- [Karpenter Provider for OCI（GitHub）](https://github.com/oracle/karpenter-provider-oci)
-- [OKE で KPO を使う（Oracle 公式ドキュメント）](https://docs.oracle.com/en-us/iaas/Content/ContEng/Tasks/conteng-kpo.htm)
+### Oracle 公式ドキュメント（日本語）
+
+- [Karpenter Provider for OCI (KPO) の使用](https://docs.oracle.com/ja-jp/iaas/Content/ContEng/Tasks/conteng-kpo.htm)
+- [OCINodeClass リファレンス](https://docs.oracle.com/ja-jp/iaas/Content/ContEng/Tasks/conteng-kpo.htm#conteng-kpo-ocinodeclass)
+- [スケジューリング、ラベルおよびテイント](https://docs.oracle.com/ja-jp/iaas/Content/ContEng/Tasks/conteng-kpo.htm#conteng-kpo-scheduling)
 - [KPO サポート リリースノート](https://docs.oracle.com/en-us/iaas/releasenotes/conteng/conteng-Karpenter-Support-Release-Note.htm)
+
+### Karpenter 公式
+
+- [Karpenter 公式サイト](https://karpenter.sh/)
+- [Disruption（Consolidation / Drift / Expiration）](https://karpenter.sh/docs/concepts/disruption/)
+- [NodePool の概念](https://karpenter.sh/docs/concepts/nodepools/)
+### GitHub
+
+- [oracle/karpenter-provider-oci](https://github.com/oracle/karpenter-provider-oci)
 - [KPO のドキュメント一覧（docs/guide）](https://github.com/oracle/karpenter-provider-oci/tree/main/docs/guide)
   - `scheduling-labels.md` … `requirements` に使えるラベル一覧
   - `ocinodeclass.md` … OCINodeClass の全パラメータ
   - `advanced-use-cases.md` … Spot・キャパシティ予約・配置グループ
-- [Karpenter 公式（NodePool の概念）](https://karpenter.sh/docs/concepts/nodepools/)
+- [本記事のデモ資材（cyberblack28/karpenter-demo）](https://github.com/cyberblack28/karpenter-demo)
