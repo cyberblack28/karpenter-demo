@@ -108,8 +108,7 @@ Karpenter が**継続的にクラスタを監視し、「今のノード構成�
 
 3 パターンあります。
 
-<!-- ▼画像①：PowerPoint「karpenter.pptx」スライド5（Consolidation における3つのパターン）を
-     画像エクスポートし、Qiita エディタにドラッグ＆ドロップしてここに挿入 -->
+![Consolidation における 3 つのパターン：空ノードの削除・統合・小型化](https://raw.githubusercontent.com/cyberblack28/karpenter-demo/main/qiita/images/consolidation-patterns.png)
 
 **① 空のノードを削除**
 
@@ -196,8 +195,7 @@ karpenter コントローラー Pod  ← 実行者
 
 このチュートリアルで作る構成です。**既存ノードプール**（karpenter コントローラーを動かす土台）と、**Karpenter が動的に作るノード**が併存する形になります。
 
-<!-- ▼画像②：PowerPoint「karpenter.pptx」スライド6（KPO デモ概要）を
-     画像エクスポートし、Qiita エディタにドラッグ＆ドロップしてここに挿入 -->
+![KPO デモ概要：既存ノードプールと Karpenter 管理ノードプールの構成](https://raw.githubusercontent.com/cyberblack28/karpenter-demo/main/qiita/images/kpo-demo-overview.png)
 
 - `karpenter` Namespace に **Karpenter Controller** が動く（既存ノードプール上）
 - `default` Namespace のアプリ Pod が増えると、**Karpenter 管理ノード**が追加される

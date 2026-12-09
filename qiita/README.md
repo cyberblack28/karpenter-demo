@@ -34,36 +34,38 @@
 
 ## 記事中の図について
 
-本文の図は原則 **Mermaid** と**アスキーアート**で表現しており、そのままでも成立します。
+本文の図は、**発表スライド（`karpenter.pptx`）からエクスポートした PNG 2 枚**と、
+**Mermaid／アスキーアート**の組み合わせです。
 
-ただし 2 箇所だけ、**発表スライド（`karpenter.pptx`）の図を貼る前提のプレースホルダー**を
-HTML コメントとして埋め込んでいます。投稿前に対応してください。
+### 埋め込み済みの画像
 
-### 画像の挿入チェックリスト
-
-| # | 挿入位置 | 元ネタ | 目印 |
+| # | 掲載位置 | ファイル | 元スライド |
 | --- | --- | --- | --- |
-| ① | 1-3「Consolidation とは」の 3 パターン冒頭 | スライド **5**（Consolidation における 3 つのパターン） | `<!-- ▼画像①` |
-| ② | 1-5「全体の構成」 | スライド **6**（KPO デモ概要） | `<!-- ▼画像②` |
+| ① | 1-3「Consolidation とは」 | [images/consolidation-patterns.png](images/consolidation-patterns.png) | スライド **5** |
+| ② | 1-5「全体の構成」 | [images/kpo-demo-overview.png](images/kpo-demo-overview.png) | スライド **6** |
 
-該当箇所は以下で探せます。
+記事中では **`raw.githubusercontent.com` の URL で参照**しています。
+PNG は正しい content-type で配信されるため、**この本文をそのまま Qiita に貼れば画像も表示されます**
+（Qiita へのアップロード作業は不要）。
 
-```bash
-grep -n '▼画像' karpenter-oke-tutorial.md
+```
+https://raw.githubusercontent.com/cyberblack28/karpenter-demo/main/qiita/images/<ファイル名>
 ```
 
-### 手順
+### Qiita にアップロードし直したい場合
 
-1. PowerPoint で対象スライドを開き、**右クリック →「図として保存」**（またはファイル → エクスポート → PNG）
-2. Qiita のエディタに **ドラッグ＆ドロップ**してアップロード
-3. 生成された `![](https://qiita-image-store...)` を、該当の HTML コメント行と置き換える
+外部参照をやめて Qiita 側でホストしたい場合は、画像をエディタにドラッグ＆ドロップし、
+生成された `![](https://qiita-image-store...)` で該当行を置き換えてください。
+記事を長期公開する場合は、こちらの方がリンク切れのリスクがありません。
 
-:::note
-HTML コメントのままでも**表示上は何も出ない**ので、貼り忘れても記事が崩れることはありません。
+:::note warn
+2 枚とも**背景が透過（RGBA）**です。Qiita のライトテーマでは問題ありませんが、
+**ダークテーマでは濃い色の文字が読みにくくなる可能性**があります。
+気になる場合は、PowerPoint から**白背景で再エクスポート**してください。
 :::
 
-### 補足：リポジトリ内の SVG について
+### 補足：`docs/images/` の SVG について
 
 `docs/images/` の SVG（`demo-overview.svg` / `consolidation-patterns.svg`）は
-**スライド／GitHub 表示用**です。Qiita に貼る場合は PNG 化が必要（Qiita は SVG 表示に制約あり）なため、
-本記事では上記のとおり PowerPoint からの画像を使う方針にしています。
+**スライド／GitHub 表示用**です。raw URL の SVG は `text/plain` で配信され画像として表示されないため、
+Qiita 記事では使っていません。
