@@ -20,35 +20,17 @@
 
 ## 投稿方法
 
-### Qiita の Web エディタに貼る場合
+本文は **Markdown 本体のみ**（front matter なし）です。Qiita の Web エディタにそのまま貼り付けてください。
 
-`---` で囲まれた**先頭の front matter を削除**し、本文のみを貼り付けます。
-タイトルとタグは Qiita の UI 側で設定してください。
+タイトルとタグは Qiita の UI 側で設定します。
 
-- タイトル：front matter の `title` の値
-- タグ：`OracleCloud` / `Kubernetes` / `OKE` / `OCI` / `Karpenter`（Qiita の上限は 5 個）
+| 項目 | 設定値 |
+| --- | --- |
+| タイトル | 【チュートリアル】OKE + Karpenter Provider for OCI (KPO) でワーカーノードを自動増減させる |
+| タグ | `OracleCloud` / `Kubernetes` / `OKE` / `OCI` / `Karpenter`（Qiita の上限は 5 個） |
 
-### qiita-cli を使う場合
-
-front matter 込みでそのまま使えます。`public/` 配下に配置します。
-
-```bash
-npx qiita init
-```
-
-```bash
-cp qiita/karpenter-oke-tutorial.md public/
-```
-
-```bash
-npx qiita preview
-```
-
-```bash
-npx qiita publish karpenter-oke-tutorial
-```
-
-> 初回公開時は `id` が `null` のままで構いません。公開後に qiita-cli が記事 ID を書き戻します。
+> qiita-cli を使う場合は、`public/` に配置したうえで `title` / `tags` などの front matter を
+> ファイル先頭に付け直してください。
 
 ## 記事中の図について
 

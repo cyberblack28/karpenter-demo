@@ -1,19 +1,3 @@
----
-title: 【チュートリアル】OKE + Karpenter Provider for OCI (KPO) でワーカーノードを自動増減させる
-tags:
-  - OracleCloud
-  - Kubernetes
-  - OKE
-  - OCI
-  - Karpenter
-private: false
-updated_at: ''
-id: null
-organization_url_name: null
-slug: ''
-ignorePublish: false
----
-
 ## はじめに
 
 Kubernetes を運用していると、「ワーカーノードを何台・どのスペックで用意するか」という悩みが必ず出てきます。少なすぎれば Pod がスケジュールできず、多すぎれば使われないノードに課金され続けます。
