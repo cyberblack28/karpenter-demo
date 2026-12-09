@@ -35,6 +35,13 @@ Karpenter・OKE の知識は不要で、このシナリオを上から順に進�
 | - | [docs/90-ca-vs-karpenter.md](docs/90-ca-vs-karpenter.md) | 【参考】Cluster Autoscaler との詳細比較・選択の目安 |
 | - | [docs/99-troubleshooting.md](docs/99-troubleshooting.md) | よくあるハマりどころ |
 
+## Qiita 記事版
+
+同じ内容を、**読者が自分で手を動かすチュートリアル形式**に再構成したものを
+[qiita/karpenter-oke-tutorial.md](qiita/karpenter-oke-tutorial.md) に置いています（1 ファイル完結）。
+
+`docs/` が発表者向け、`qiita/` が記事読者向けという住み分けです。詳細は [qiita/README.md](qiita/README.md) を参照してください。
+
 ## ディレクトリ構成
 
 ```
