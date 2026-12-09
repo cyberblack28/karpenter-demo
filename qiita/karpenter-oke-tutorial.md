@@ -1,0 +1,967 @@
+---
+title: 【チュートリアル】OKE + Karpenter Provider for OCI (KPO) でワーカーノードを自動増減させる
+tags:
+  - OracleCloud
+  - Kubernetes
+  - OKE
+  - OCI
+  - Karpenter
+private: false
+updated_at: ''
+id: null
+organization_url_name: null
+slug: ''
+ignorePublish: false
+---
+
+## はじめに
+
+Kubernetes を運用していると、「ワーカーノードを何台・どのスペックで用意するか」という悩みが必ず出てきます。少なすぎれば Pod がスケジュールできず、多すぎれば使われないノードに課金され続けます。
+
+この悩みを解決するのが **Karpenter** です。そして OCI 向けの実装である **Karpenter Provider for OCI（KPO）** は Oracle 公式から提供され、**すでに GA 済み**です。
+
+この記事では、OKE（OCI Kubernetes Engine）に KPO を導入し、**Pod を増やすとノードが自動で増え、Pod を減らすとノードが自動で消える**ところまでを、手を動かしながら確認します。
+
+:::note info
+本記事の手順は、実機（OKE / Kubernetes **1.36.1** / リージョン `uk-london-1` / **OCI VCN-Native Pod Networking**）で検証したものです。掲載しているコマンド出力は実際の実行結果を元にしています。
+:::
+
+## この記事のゴール
+
+最終的に、以下が自分の手で確認できる状態になります。
+
+- `kubectl scale` で Pod を増やすと、**数十秒〜数分でワーカーノードが自動追加**される
+- Pod を減らすと、**不要なノードが自動で削除・統合（Consolidation）**される
+- 事前にノードプールのシェイプや台数を固定しなくてよくなる
+
+```mermaid
+flowchart LR
+    A["kubectl scale<br/>Pod を増やす"] --> B["Pod が Pending<br/>(載る場所がない)"]
+    B --> C["karpenter controller<br/>が検知"]
+    C -->|"OCI API"| D["Compute インスタンス<br/>を起動"]
+    D --> E["ノードとして Join<br/>Pod が Running"]
+    E -->|"Pod が減る"| F["Consolidation<br/>不要ノードを削除"]
+```
+
+## 対象読者
+
+- `kubectl` で Pod / Deployment を操作したことがある方
+- OKE を触ったことがある、または触れる環境がある方
+- Karpenter は名前を聞いたことがある程度でOK
+
+所要時間は、OKE クラスタが既にあれば **40〜60 分**程度です。
+
+---
+
+# 1. Karpenter とは
+
+Karpenter（カーペンター）は Kubernetes 向けの **ノードオートスケーラー**（ノードを自動で増減させる仕組み）です。CNCF プロジェクトで、もともと AWS で生まれましたが、現在は各クラウド向けのプロバイダー実装が提供されています。
+
+OCI 向けが **Karpenter Provider for OCI（KPO）** です。
+
+## 1-1. Cluster Autoscaler との違い
+
+Kubernetes には従来から **Cluster Autoscaler（CA）** というノード自動増減の仕組みがあります。まず押さえておきたいのは、**両者の目的は同じ**だという点です。
+
+> どちらも、スケジュールできない Pod を検出してノードを追加し、不要になったノードを削除・統合します。
+
+違うのは**そこに至るアプローチ**です。
+
+| | 仕組み |
+| --- | --- |
+| **Cluster Autoscaler** | 「**既存のノードグループの台数を増減する**」仕組み |
+| **Karpenter** | 「**Pod の要件に合うノードを動的に設計・作成し、ライフサイクルまで管理する**」仕組み |
+
+| 観点 | Cluster Autoscaler | Karpenter |
+| --- | --- | --- |
+| **基本モデル** | 事前に作成したノードグループのサイズを変更 | NodePool の制約から、必要な個別ノードを動的に作成 |
+| **ノード選択** | 複数の既存ノードグループから最適なものを選択 | Pod の CPU・メモリ、Affinity、Taint/Toleration、Zone、アーキテクチャなどから適切なノードを選択 |
+| **スケールイン** | 不要なノードをノードグループから削除 | 空ノード削除、集約、**より安価なノードへの置換** |
+| **ライフサイクル管理** | 基本的にスケーリングのみ | Consolidation、Drift、Expiration、中断対応なども管理 |
+| **クラウド対応** | 対応プロバイダーが多い | Provider 実装が必要で、成熟度が Provider ごとに異なる |
+| **主な特徴** | Group-based autoscaling | **Group-less / auto-provisioning** |
+
+実務で一番効いてくるのは「**ノードグループを何種類も作らなくて済む**」点です。
+
+CA では「シェイプ × サイズ × オンデマンド/Spot」の組み合わせごとにノードグループが必要で、`E5.Flex / E4.Flex` × `1 OCPU / 2 OCPU` × `オンデマンド / Spot` だけで **8 グループ**になります。そして **Kubernetes のバージョンアップやイメージ更新のたびに、全グループへ同じ作業を繰り返す**ことになります。
+
+Karpenter なら、候補を列挙した **NodePool 1 つ**で済みます。
+
+:::note warn
+**よくある誤解：「CA は空のノードしか消せない」は正確には誤りです。**
+CA も使用率が閾値未満（既定 50%）のノードは、Pod を退避させたうえで削除します。ただし `kube-system` の Pod（PDB 無し）、ローカルストレージを使う Pod、コントローラーに属さない単体 Pod などが載っていると削除がブロックされるため、**運用実感としては「空にならないと消えない」状態になりやすい**、というのが実情です。
+
+本質的な差は「**より安いノードへの置き換えができるか**」です。CA は事前定義したノードグループの台数を増減させるだけなので、「8 CPU のノードに Pod が 1 つだけ」という状態を「2 CPU のノードに置き換える」ことができません（既に空きのあるノードが稼働していれば寄せられますが、**そのために新しくノードを作ることはできません**）。
+:::
+
+## 1-2. 注意：どちらも「Pod の数」は増減させません
+
+混同されやすい点です。CA も Karpenter も **ノードを増減させるだけ**で、Deployment のレプリカ数は変更しません。
+
+```
+HPA             … Pod の数を増減させる
+CA / Karpenter  … Pod を載せるノードを増減させる
+```
+
+また、ノード追加・統合の判断は主に Pod の **`resources.requests`** に基づいており、**実際の CPU・メモリ使用率は見ていません**。そのため、適切な Resource Request の設定が前提になります。
+
+## 1-3. Consolidation（統合）とは
+
+Karpenter が**継続的にクラスタを監視し、「今のノード構成には無駄がある」と判断したら自動でノードを整理する仕組み**です。スケールアウトの**逆方向**、つまりコストを切り詰める側の機能で、後半のチュートリアル②の主役になります。
+
+3 パターンあります。
+
+**① 空のノードを削除**
+
+```
+Node A [ Pod Pod ]     Node B [ 空 ]
+                          ↓ 削除
+```
+
+**② Pod を寄せてノードを削除**
+
+```
+Node A [ Pod     ]     Node B [ Pod ]
+          ↓ Pod を A に寄せられると判断
+Node A [ Pod Pod ]     Node B → 削除
+```
+
+**③ より小さい（安い）ノードに置き換え**
+
+```
+Node [ 4 OCPU の大きいノード / Pod は 1 つだけ ]
+          ↓ 新しい小さいノードを作成 → Pod 移動 → 旧ノード削除
+Node [ 1 OCPU の小さいノード / Pod 1 つ ]
+```
+
+③ は「既存ノードのスペックを変更する」のではなく、**新しいノードを作ってから古いノードを消す**という置き換えです。リサイズではない点に注意してください。
+
+:::note info
+**「空」の定義**
+Pod がゼロという意味ではなく、**中断コストがゼロの Pod しか無い**状態です。DaemonSet（`csi-oci-node` / `kube-proxy` など）が載っていても「空」と判定されます。
+:::
+
+動作は NodePool の `disruption` で制御します。
+
+| `consolidationPolicy` | ① 空ノード削除 | ② 統合 | ③ 小型化 |
+| --- | --- | --- | --- |
+| `WhenEmpty` | ✅ | ❌ | ❌ |
+| `WhenEmptyOrUnderutilized` | ✅ | ✅ | ✅ |
+
+本記事では変化が見えやすい `WhenEmptyOrUnderutilized` を使います。
+
+:::note alert
+②③では Pod の退避（drain）が発生し、**Pod は別ノードで起動し直します**（IP も変わります）。本番環境では、停止させたくないワークロードを `PodDisruptionBudget` や `karpenter.sh/do-not-disrupt: "true"` アノテーションで保護してください。
+:::
+
+## 1-4. 覚えておきたい 2 つの CRD
+
+KPO を使うときに書くのは、主に次の 2 つです。
+
+| リソース | API グループ | 役割 | たとえるなら |
+| --- | --- | --- | --- |
+| **OCINodeClass** | `oci.oraclecloud.com/v1beta1` | OCI 固有の「ノードの作り方」。イメージ・ブートボリューム・サブネット・VNIC | **どんなマシンを作るか**（部品表） |
+| **NodePool** | `karpenter.sh/v1` | スケール・統合の運用ルール。シェイプ候補・上限・Consolidation ポリシー | **いつ・どれだけ作る／消すか**（運用ルール） |
+
+重要なのは、**この 2 つは「設定」であり、実際に動くのは karpenter コントローラー Pod** だという点です。
+
+```
+OCINodeClass ＋ NodePool   ← 設定（宣言）
+        ↓ 読み取る
+karpenter コントローラー Pod  ← 実行者
+        ↓ 作る / 消す
+   NodeClaim → Node / OCI インスタンス
+```
+
+:::note info
+**OCINodeClass / NodePool はどの Namespace にも属しません**（クラスタスコープ）。`-n` を付けても無視されます。実体として動く Pod は `karpenter` Namespace のコントローラーだけです。
+:::
+
+---
+
+# 2. 環境準備
+
+## 2-1. 必要なツール
+
+| ツール | 用途 | 確認コマンド |
+| --- | --- | --- |
+| OCI CLI | OCID の確認・OCI 操作 | `oci --version` |
+| kubectl | クラスタ操作 | `kubectl version --client` |
+| helm | KPO インストール | `helm version` |
+
+## 2-2. OKE クラスタ
+
+**Kubernetes バージョンと KPO バージョンの対応**を先に確認します。
+
+| Kubernetes | 必要な KPO バージョン |
+| --- | --- |
+| 1.31 – 1.34 | v1.0.0 以降 |
+| 1.35 | v1.1.0 以降 |
+| 1.36 | v1.3.0 以降 |
+
+そして **既存の管理対象ノードプールが最低 1 つ必要**です。
+
+:::note warn
+KPO コントローラー（karpenter Pod）を動かす「土台」が必要なためです。ここは**小さめのノード 1〜2 台**（例：`VM.Standard.E5.Flex` / OCPU 1〜2）で十分です。
+
+このノードプールは、以降のチュートリアルで**自動追加されるノードとは別物**です。混同しやすいので意識しておいてください。
+:::
+
+接続確認をしておきます。
+
+```bash
+kubectl get nodes
+```
+
+## 2-3. 【最重要】自分のクラスタの CNI を確認する
+
+:::note alert
+**ここを間違えるとノードが `NotReady` のままになります。** 必ず最初に確認してください。筆者も実際にここでハマりました。
+:::
+
+```bash
+kubectl get ds -n kube-system
+```
+
+実行結果の例（検証環境の実際の出力）：
+
+```
+NAME                                DESIRED   CURRENT   READY   NODE SELECTOR
+csi-oci-node                        2         2         2       <none>
+kube-proxy                          2         2         2       beta.kubernetes.io/os=linux
+proxymux-client                     2         2         2       node.info.ds_proxymux_client=true
+vcn-native-ip-cni                   2         2         2       <none>
+```
+
+| 出力にあるもの | CNI | この記事での扱い |
+| --- | --- | --- |
+| `vcn-native-ip-cni` | **VCN-Native Pod Networking** | **本記事の手順どおり**（セカンダリ VNIC が必須） |
+| `kube-flannel-ds` | **Flannel** | 後述の「Flannel の場合」を参照 |
+
+ノードプールの設定からも確認できます。
+
+```bash
+oci ce node-pool get --node-pool-id <node-pool-ocid> --query 'data."node-config-details"."node-pool-pod-network-option-details"'
+```
+
+VCN-Native の場合の出力例：
+
+```json
+{
+  "cni-type": "OCI_VCN_IP_NATIVE",
+  "max-pods-per-node": 31,
+  "pod-subnet-ids": ["ocid1.subnet.oc1..."]
+}
+```
+
+## 2-4. 使う値を先に集めておく
+
+以降の YAML・コマンドで使います。**先にメモしておくとスムーズです。**
+
+| プレースホルダー | 意味 | 取得場所 |
+| --- | --- | --- |
+| `<cluster-ocid>` | OKE クラスタの OCID | コンソール → Kubernetes Engine → クラスタ詳細 |
+| `<cluster-compartment-id>` | クラスタのコンパートメント OCID | クラスタ詳細 |
+| `<vcn-compartment-id>` | VCN のコンパートメント OCID | ネットワーキング → VCN |
+| `<apiserver-private-ip>` | API サーバーのプライベート IP | 下記コマンド |
+| `<worker-subnet-ocid>` | ワーカーノード用サブネット OCID | VCN → サブネット |
+| `<worker-nsg-ocid>` | ワーカーノード用 NSG OCID（任意） | VCN → NSG |
+| `<pod-subnet-ocid>` | **Pod 用サブネット OCID**（VCN-Native で必須） | 下記コマンド |
+
+API サーバーのプライベート IP：
+
+```bash
+kubectl get endpoints kubernetes -o jsonpath='{.subsets[0].addresses[0].ip}'
+```
+
+### Pod サブネット OCID の調べ方
+
+既存ノードプールの設定から取得するのが確実です。3 ステップで取れます。
+
+```bash
+# ① クラスタ OCID
+oci ce cluster list --compartment-id <cluster-compartment-id> \
+  --query 'data[].{name:name,id:id,state:"lifecycle-state"}' --output table
+```
+
+```bash
+# ② ノードプール OCID
+oci ce node-pool list --compartment-id <cluster-compartment-id> --cluster-id <cluster-ocid> \
+  --query 'data[].{name:name,id:id}' --output table
+```
+
+```bash
+# ③ Pod サブネット OCID（本命）
+oci ce node-pool get --node-pool-id <node-pool-ocid> \
+  --query 'data."node-config-details"."node-pool-pod-network-option-details"'
+```
+
+出力の **`pod-subnet-ids`** が目的の値です。
+
+:::note info
+**`<pod-subnet-ocid>` は `<worker-subnet-ocid>` と同じ OCID でも問題ありません。**
+OKE ではワーカーと Pod で同一サブネットを使う構成が正式にサポートされています。既存ノードプールと同じ値を指定するのが最も確実です（検証環境も同一でした）。
+
+ただし同一サブネットの場合、ノードと Pod で IP を食い合います。1 ノードあたりの消費 IP は `1 + ipCount` です。
+:::
+
+## 2-5. IAM ポリシー
+
+KPO は OCI API を叩いて**インスタンスやボリュームを作成／削除**します。そのための権限を **ワークロードアイデンティティ（Workload Identity）** で付与します。
+
+### KPO 本体のポリシー
+
+コンソールの **アイデンティティ → ポリシー** で作成します。`namespace` / `service_account` は後の Helm インストール先と一致させる必要があります（本記事では両方 `karpenter`）。
+
+```
+Allow any-user to manage instance-family in compartment <compartment-name> where all {
+  request.principal.type = 'workload',
+  request.principal.namespace = 'karpenter',
+  request.principal.service_account = 'karpenter',
+  request.principal.cluster_id = '<cluster-ocid>'
+}
+
+Allow any-user to manage volume-family in compartment <compartment-name> where all {
+  request.principal.type = 'workload',
+  request.principal.namespace = 'karpenter',
+  request.principal.service_account = 'karpenter',
+  request.principal.cluster_id = '<cluster-ocid>'
+}
+
+Allow any-user to manage virtual-network-family in compartment <compartment-name> where all {
+  request.principal.type = 'workload',
+  request.principal.namespace = 'karpenter',
+  request.principal.service_account = 'karpenter',
+  request.principal.cluster_id = '<cluster-ocid>'
+}
+
+Allow any-user to inspect compartments in compartment <compartment-name> where all {
+  request.principal.type = 'workload',
+  request.principal.namespace = 'karpenter',
+  request.principal.service_account = 'karpenter',
+  request.principal.cluster_id = '<cluster-ocid>'
+}
+```
+
+### 新ノードがクラスタに参加するためのポリシー
+
+Karpenter が作ったインスタンスが OKE に **Join** できるよう、動的グループとポリシーを作成します。
+
+動的グループ（例：`kpo-nodes-dyn-grp`）のマッチングルール：
+
+```
+ALL {instance.compartment.id = '<compartment-ocid>'}
+```
+
+ポリシー：
+
+```
+Allow dynamic-group kpo-nodes-dyn-grp to {CLUSTER_JOIN} in compartment <compartment-name>
+  where { target.cluster.id = '<cluster-ocid>' }
+```
+
+:::note info
+ここまでで「**KPO が OCI インスタンスを作れる**」＋「**作ったノードが OKE に参加できる**」状態になります。権限不足は代表的なハマりどころなので、丁寧に確認しておくと後が楽です。
+:::
+
+---
+
+# 3. KPO をインストールする
+
+## 3-1. Helm リポジトリを追加
+
+```bash
+helm repo add karpenter-provider-oci https://oracle.github.io/karpenter-provider-oci/charts
+helm repo update karpenter-provider-oci
+```
+
+利用可能なバージョンを確認し、2-2 の対応表に合うものを選びます。
+
+```bash
+helm search repo karpenter-provider-oci/karpenter --versions
+```
+
+## 3-2. values.yaml を作成
+
+```yaml:values.yaml
+settings:
+  clusterCompartmentId: "<cluster-compartment-id>"
+  vcnCompartmentId: "<vcn-compartment-id>"
+  # VCN-Native Pod Networking の場合は true
+  ociVcnIpNative: true
+  # API サーバーのプライベート IP
+  apiserverEndpoint: "<apiserver-private-ip>"
+
+# 困ったときは debug にすると原因を追いやすい
+logLevel: info
+```
+
+:::note alert
+**`ociVcnIpNative` は実際の CNI と必ず一致させてください。**
+
+| クラスタの CNI | 設定値 |
+| --- | --- |
+| VCN-Native | `true` |
+| Flannel | `false` |
+
+ここが食い違うと、ノードは起動して**クラスタ参加まで成功する**のに、**CNI が初期化されず `NotReady` のまま**になります。2-3 で確認した結果に合わせてください。
+:::
+
+## 3-3. インストール
+
+```bash
+helm install karpenter karpenter-provider-oci/karpenter \
+  --version <chart-version> \
+  --values values.yaml \
+  --namespace karpenter \
+  --create-namespace
+```
+
+後から `values.yaml` を変更した場合は `upgrade` で反映します。
+
+```bash
+helm upgrade karpenter karpenter-provider-oci/karpenter \
+  --values values.yaml \
+  --namespace karpenter
+```
+
+## 3-4. 起動確認
+
+```bash
+kubectl get pods -n karpenter
+```
+
+実際の出力：
+
+```
+NAME                         READY   STATUS    RESTARTS   AGE
+karpenter-66cc7cb555-n7ndp   1/1     Running   0          26s
+karpenter-66cc7cb555-xzj98   1/1     Running   0          27s
+```
+
+:::note info
+デフォルトで **2 レプリカ**（HA 構成）で起動します。片方がリーダーになり、もう片方は待機します。
+:::
+
+ログも確認します。
+
+```bash
+kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=50
+```
+
+**ここで注目すべきは次の 3 点**です。
+
+```
+"message":"ListAvailabilityDomains success","duration_ms":71
+"message":"ListShapes success","duration_ms":201
+"message":"refresh cluster version done","version":"1.36.1"
+```
+
+- `ListAvailabilityDomains success` / `ListShapes success` … **OCI API 呼び出しが成功**しています。つまり **2-5 の IAM 設定が正しく効いている**証拠です
+- `refresh cluster version done` … クラスタに正しく接続できています
+- `ERROR` レベルのログが**出ていない**こと
+
+さらに、利用可能なシェイプの一覧もログに出ます。後で NodePool に書くシェイプが**そのリージョンに存在するか**を事前に確認できます。
+
+```
+"message":"available shapes of ad","shapes":[...,"VM.Standard.E5.Flex","VM.Standard.E4.Flex",...]
+```
+
+:::note warn
+**`Running` にならない / `CrashLoopBackOff` になる場合**
+
+- IAM ポリシーの `namespace` / `service_account` / `cluster_id` が Helm のインストール先と一致しているか
+- `apiserverEndpoint` が正しいプライベート IP か
+
+この 2 つがほとんどの原因です。
+:::
+
+---
+
+# 4. OCINodeClass と NodePool を作成する
+
+## 4-1. OCINodeClass（ノードの作り方）
+
+```yaml:ocinodeclass.yaml
+apiVersion: oci.oraclecloud.com/v1beta1
+kind: OCINodeClass
+metadata:
+  name: default
+spec:
+  # 起動できるシェイプのサイズ候補（Flex シェイプの OCPU / メモリ）
+  shapeConfigs:
+    - ocpus: 1
+      memoryInGbs: 8
+    - ocpus: 2
+      memoryInGbs: 16
+
+  # ブートボリューム & イメージ（OKE 対応イメージを自動選択）
+  volumeConfig:
+    bootVolumeConfig:
+      sizeInGBs: 50
+      imageConfig:
+        imageType: OKEImage
+        imageFilter:
+          osFilter: "Oracle Linux"
+          osVersionFilter: "8"
+
+  networkConfig:
+    # ワーカーノード本体の VNIC
+    primaryVnicConfig:
+      subnetConfig:
+        subnetId: <worker-subnet-ocid>
+      # NSG を使わない場合はこのブロックごと削除
+      networkSecurityGroupConfigs:
+        - networkSecurityGroupId: <worker-nsg-ocid>
+
+    # Pod 用のセカンダリ VNIC（VCN-Native では必須）
+    secondaryVnicConfigs:
+      - subnetConfig:
+          subnetId: <pod-subnet-ocid>   # ワーカーと同じ OCID でも可
+        ipCount: 16                      # 2 の累乗（最大 256）
+```
+
+置き換えるのは `<worker-subnet-ocid>` / `<worker-nsg-ocid>` / `<pod-subnet-ocid>` の 3 つです。
+
+適用します。
+
+```bash
+kubectl apply -f ocinodeclass.yaml
+```
+
+### 主なフィールド
+
+| フィールド | 意味 |
+| --- | --- |
+| `shapeConfigs` | Flex シェイプの OCPU / メモリの候補 |
+| `volumeConfig.bootVolumeConfig.imageConfig` | 使う OS イメージ |
+| `networkConfig.primaryVnicConfig` | **ノード本体**を置くサブネット / NSG |
+| `networkConfig.secondaryVnicConfigs` | **Pod 用**のセカンダリ VNIC。VCN-Native では**必須** |
+
+:::note info
+**イメージ OCID は自動で解決されます。**
+`imageType: OKEImage` と `imageFilter` の条件だけ書けば、KPO が**クラスタのバージョンに合う実際のイメージ OCID を探して解決**します。イメージ OCID を調べて書く必要はありません。
+
+一方、**サブネットと NSG の OCID は手動指定が必須**です。環境依存のためです。
+:::
+
+:::note alert
+**最大のハマりどころ：`secondaryVnicConfigs` の設定漏れ**
+VCN-Native クラスタでこれを書き忘れると、ノードは起動して**クラスタ参加まで成功する**のに、CNI が乗らず **`NotReady` のまま**になります。
+:::
+
+### `ipCount` の決め方
+
+そのノードで Pod に割り当てる IP の数です（2 の累乗、最大 256）。既存ノードプールの `max-pods-per-node` と同程度にしておくと揃った挙動になります（例：`31` なら `32`）。チュートリアル用途なら `16` で十分です。
+
+## 4-2. NodePool（スケールの運用ルール）
+
+こちらは環境依存の値がないので、そのまま使えます。
+
+```yaml:nodepool.yaml
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: default
+spec:
+  template:
+    spec:
+      # チュートリアルでは自動失効させない
+      expireAfter: Never
+
+      # どの OCINodeClass を使うか
+      nodeClassRef:
+        group: oci.oraclecloud.com
+        kind: OCINodeClass
+        name: default
+
+      requirements:
+        # オンデマンドのみ（Spot/Preemptible は使わない）
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values:
+            - on-demand
+        # 使ってよいシェイプの候補
+        - key: oci.oraclecloud.com/instance-shape
+          operator: In
+          values:
+            - VM.Standard.E5.Flex
+            - VM.Standard.E4.Flex
+
+  disruption:
+    consolidationPolicy: WhenEmptyOrUnderutilized
+    consolidateAfter: 1m
+
+  # 暴走防止の安全弁
+  limits:
+    cpu: 16
+    memory: 64Gi
+```
+
+```bash
+kubectl apply -f nodepool.yaml
+```
+
+### ポイント
+
+| 設定 | 値 | 意味 |
+| --- | --- | --- |
+| `requirements`（capacity-type） | `on-demand` | オンデマンドのみ |
+| `requirements`（instance-shape） | `E5.Flex` / `E4.Flex` | 使ってよいシェイプ候補 |
+| `disruption.consolidationPolicy` | `WhenEmptyOrUnderutilized` | 空 or 低使用率のノードを統合 |
+| `disruption.consolidateAfter` | `1m` | 1 分様子を見てから統合（チュートリアル用に短め） |
+| `limits.cpu` | `16` | この NodePool 全体で最大 16 CPU まで |
+
+:::note alert
+**`limits` は必ず入れてください。** 設定ミスや想定外の Pod 増加で、ノードが無制限に増えて課金が膨らむのを防ぐ安全弁です。
+:::
+
+### 「選べる範囲」は 2 つのファイルの掛け算で決まる
+
+ここは理解しておくと後で効いてきます。
+
+```
+nodepool.yaml   : シェイプの種類（E5.Flex / E4.Flex）    … 2 通り
+ocinodeclass.yaml : サイズ（1 OCPU/8GB, 2 OCPU/16GB）  … 2 通り
+                                              ↓
+                               2 × 2 = 4 通りから選択
+```
+
+Karpenter はこの範囲内で、Pod の要求に合うものを選びます。同じことを Cluster Autoscaler でやるには**ノードグループを 4 つ**作る必要があります。
+
+## 4-3. 作成確認
+
+```bash
+kubectl get ocinodeclass
+kubectl get nodepool
+```
+
+実際の出力：
+
+```
+NAME      READY   AGE
+default   True    94s
+
+NAME      NODECLASS   NODES   READY   AGE
+default   default     0       True    44s
+```
+
+**ここで確認すべき 3 点**です。
+
+1. `ocinodeclass` の **`READY` が `True`** … サブネット OCID とイメージフィルタの解決に成功しています。OCID を間違えていると `False` になるので、**重要な合格サイン**です
+2. `nodepool` の **`NODECLASS` が `default`** … 参照が正しく解決できています
+3. `nodepool` の **`NODES` が `0`** … **これが正しい状態**です。未スケジュールの Pod がまだ無いので、ノードは増えません
+
+解決されたイメージを目視したい場合：
+
+```bash
+kubectl get ocinodeclass default -o yaml
+```
+
+`status` セクションに、解決済みのイメージ OCID が入っています。
+
+## 4-4. （参考）Flannel クラスタの場合
+
+本記事は VCN-Native 前提です。CNI が **Flannel** の場合、Pod はノードの overlay ネットワークを使うため**セカンダリ VNIC は不要**です。次の 2 点を変更してください。
+
+1. `OCINodeClass` から `secondaryVnicConfigs` ブロックを**削除**
+2. `values.yaml` を `settings.ociVcnIpNative: false` に変更して `helm upgrade`
+
+---
+
+# 5. チュートリアル① Pod を増やしてノードを自動追加する
+
+いよいよ本番です。
+
+## 5-1. 監視用のターミナルを用意する
+
+変化が見えるよう、ターミナルを 3 つ開いておきます（`tmux` や Windows Terminal の分割が便利です）。
+
+```bash
+# ターミナル A：ノードの動き
+kubectl get nodes -L karpenter.sh/nodepool -w
+```
+
+```bash
+# ターミナル B：Karpenter が作るノード要求（NodeClaim）
+kubectl get nodeclaims -w
+```
+
+ターミナル C は操作用です。以降のコマンドはここで実行します。
+
+## 5-2. デモ用 Deployment を投入する
+
+1 Pod で CPU 1 つを要求するダミー Deployment です。意図的にリソースを「膨らませて」ノード追加を誘発します。
+
+```yaml:inflate.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inflate
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: inflate
+  template:
+    metadata:
+      labels:
+        app: inflate
+    spec:
+      terminationGracePeriodSeconds: 0
+      containers:
+        - name: inflate
+          image: registry.k8s.io/pause:3.9
+          resources:
+            requests:
+              cpu: "1"
+              memory: "256Mi"
+```
+
+:::note warn
+**イメージ名は必ず完全修飾名（レジストリ込み）で指定してください。**
+OKE のノードは **cri-o の short-name モード**により、`pause` や `nginx` といった短縮名を拒否します（`ImageInspectError` になります）。`registry.k8s.io/pause:3.9` のように書く必要があります。
+:::
+
+```bash
+kubectl apply -f inflate.yaml
+```
+
+`replicas: 0` なので、この時点では何も起きません。
+
+## 5-3. Pod を一気に増やす
+
+既存ノードに載り切らない状況を作ります。
+
+```bash
+kubectl scale deployment/inflate --replicas=5
+```
+
+## 5-4. 何が起きるか観察する
+
+数十秒で、以下が順番に起こります。
+
+**① Pod が Pending になる**（載せる場所がない）
+
+```bash
+kubectl get pods -l app=inflate
+```
+
+**② Karpenter が NodeClaim を作成する**（ターミナル B に新しい行が出ます）
+
+```bash
+kubectl get nodeclaims
+```
+
+**③ OCI 上でインスタンスが起動し、ノードとして Join する**（ターミナル A に新ノードが出ます）
+
+**④ Pending だった Pod が新ノードで `Running` になる**
+
+Karpenter が「なぜそのノードを選んだか」はイベントで確認できます。
+
+```bash
+kubectl describe nodeclaim
+```
+
+## 5-5. 【重要】2 つの「ノードプール」は別物
+
+ここが最も混乱しやすいポイントです。
+
+| 用語 | 実体 | 管理者 |
+| --- | --- | --- |
+| **OKE ノードプール** | OCI のリソース。固定シェイプ・台数を定義 | OKE |
+| **Karpenter NodePool** | Kubernetes の CRD（`karpenter.sh/v1`） | Karpenter |
+
+Karpenter が作ったノードは **BYON（Bring Your Own Node／自己管理ノード）** としてクラスタに直接登録されるため、**既存の OKE ノードプールには所属しません**。
+
+```bash
+kubectl get nodes -L karpenter.sh/nodepool
+```
+
+ラベル列に `default` が入るのが Karpenter ノード、**空欄が既存ノードプール**のノードです。
+
+ノードのラベルでも確認できます。
+
+```bash
+kubectl get node <新ノード名> -o jsonpath='{.metadata.labels}' | tr ',' '\n' | grep -E "byon|karpenter"
+```
+
+`oci.oraclecloud.com/node.info.byon=true` が付いていれば、マネージドノードプール外のノードです。
+
+:::note warn
+OCI コンソールで見ると、**Compute のインスタンス一覧には表示されますが、OKE のノードプールのノード数は増えません**。そのため**後片付けの方法も変わります**（後述）。
+:::
+
+## 5-6. （応用）上限に当ててみる
+
+`limits` が効いていることも確認できます。
+
+```bash
+kubectl scale deployment/inflate --replicas=30
+```
+
+一部の Pod が Pending のまま残り、イベントに上限到達のメッセージが出ます。
+
+```bash
+kubectl get events --sort-by=.lastTimestamp | tail -n 30
+```
+
+確認できたら戻しておきます。
+
+```bash
+kubectl scale deployment/inflate --replicas=5
+```
+
+---
+
+# 6. チュートリアル② Pod を減らしてノードを自動削除する
+
+Karpenter の真骨頂、**Consolidation** を確認します。
+
+## 6-1. Pod を減らす
+
+```bash
+kubectl scale deployment/inflate --replicas=1
+```
+
+## 6-2. 何が起きるか観察する
+
+`consolidateAfter: 1m` の設定により、**約 1 分後**に統合が始まります。
+
+1. 使われなくなったノードが**空 or 低使用率**と判定される
+2. Karpenter が残った Pod を別ノードへ**退避（drain）**する
+3. 不要になったノードの NodeClaim が削除され、**OCI インスタンスが終了**する
+4. ターミナル A からノードが消えていく
+
+Karpenter の判断はログで確認できます。
+
+```bash
+kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=50 | grep -i consolidat
+```
+
+`disrupting node(s) via consolidation` のようなログが出ます。
+
+:::note info
+**削除は 1 台ずつ進むことがあります。**
+`disruption.budgets` を明示していないため、Karpenter のデフォルト（同時に 10%）が適用されます。台数が少ないと 1 台ずつ順番に削除されるので、同時に消えなくても正常です。
+:::
+
+## 6-3. 0 まで減らして全部片付く様子を見る
+
+```bash
+kubectl scale deployment/inflate --replicas=0
+```
+
+しばらくすると、Karpenter が作ったノードは**すべて削除**され、最初の「土台」ノードだけが残ります。
+
+```bash
+kubectl get nodes -L karpenter.sh/nodepool
+```
+
+:::note info
+**Cluster Autoscaler の `min-nodes` に相当する設定は Karpenter にありません。**
+必要がなければ遠慮なく 0 まで落ちます。これが「必要な分だけ払う」の実体です。
+
+なお、ノードには `csi-oci-node` / `kube-proxy` / `vcn-native-ip-cni` などの DaemonSet Pod が残り続けますが、**DaemonSet の Pod は「空」判定を妨げません**。「Pod が 4 つ乗っているのに消えるの？」となりやすいポイントです。
+:::
+
+## 6-4. 3 パターンのどれが見えるか
+
+| パターン | このチュートリアルでの見えやすさ | 操作 |
+| --- | --- | --- |
+| ① 空ノードの削除 | ⭕ 確実 | `--replicas=0` |
+| ② Pod を寄せて削除 | ⭕ 見えやすい | `--replicas=1` |
+| ③ 小型化（置き換え） | △ 条件依存で狙いにくい | — |
+
+③ は「既存ノードに空きがなく、かつ置き換えた方が安くなる」という条件が揃ったときにしか起きないため、意図的に再現するのは難しいです。
+
+---
+
+# 7. 後片付け
+
+:::note alert
+**課金が続かないよう、必ず実施してください。**
+:::
+
+## 7-1. デモ用アプリを削除
+
+```bash
+kubectl delete -f inflate.yaml
+```
+
+## 7-2. NodePool を削除（Karpenter 管理ノードを撤収）
+
+NodePool を消すと、その NodePool が作ったノードもすべて片付きます。
+
+:::note alert
+**片付けは必ず `kubectl` から行ってください。**
+Karpenter のノードは BYON で **OKE ノードプールには所属しない**ため、OCI コンソールでノードプールを操作しても消えません。また、コンソールからインスタンスを直接終了させるのも非推奨です（Karpenter の管理状態とズレます）。
+:::
+
+```bash
+kubectl delete -f nodepool.yaml
+```
+
+ノードが消えていくのを見届けます。
+
+```bash
+kubectl get nodeclaims -w
+```
+
+```bash
+kubectl get nodes -l karpenter.sh/nodepool -w
+```
+
+## 7-3. OCINodeClass を削除
+
+```bash
+kubectl delete -f ocinodeclass.yaml
+```
+
+## 7-4. KPO 本体をアンインストール（任意）
+
+```bash
+helm uninstall karpenter -n karpenter
+kubectl delete namespace karpenter
+```
+
+## 7-5. 最終確認
+
+OCI コンソールの **Compute → インスタンス**一覧に、Karpenter が作ったインスタンスが残っていないことを目視確認しておくと安心です。
+
+---
+
+# 8. まとめ
+
+このチュートリアルで確認できたことを整理します。
+
+- **Pod を増やすだけでノードが自動追加**される。事前にシェイプや台数を固定する必要がない
+- **Pod を減らすとノードが自動で削除・統合**される。`min-nodes` の概念がないので 0 まで落ちる
+- 設定は **OCINodeClass（作り方）** と **NodePool（運用ルール）** の 2 つだけ。実行するのは karpenter コントローラー
+- Cluster Autoscaler との本質的な差は「**より安いノードへの置き換えができるか**」と「**ノードグループを何種類も作らなくて済むか**」
+
+導入時に気をつける点は 2 つに集約されます。
+
+1. **CNI の確認**（`kubectl get ds -n kube-system`）— VCN-Native なら `ociVcnIpNative: true` ＋ `secondaryVnicConfigs` が必須
+2. **`limits` の設定** — ノードが無制限に増えないための安全弁
+
+### 選択の目安
+
+| 状況 | おすすめ |
+| --- | --- |
+| 少数の標準化されたノード構成を安定運用したい | **Cluster Autoscaler** |
+| ワークロードが多様で、インスタンス選択やコスト最適化を動的に行いたい | **Karpenter** |
+| 固定的なシステム用ノードと、変動するアプリ用ノードを分けたい | **固定ノードプール ＋ Karpenter の併用** |
+
+本記事の構成はまさに 3 番目です。KPO コントローラーを動かす既存ノードプール（固定）と、Karpenter が動的に作るノード（変動）を併用しています。実運用でも、この組み合わせが現実的な出発点になると思います。
+
+## 参考リンク
+
+- [Karpenter Provider for OCI（GitHub）](https://github.com/oracle/karpenter-provider-oci)
+- [OKE で KPO を使う（Oracle 公式ドキュメント）](https://docs.oracle.com/en-us/iaas/Content/ContEng/Tasks/conteng-kpo.htm)
+- [KPO サポート リリースノート](https://docs.oracle.com/en-us/iaas/releasenotes/conteng/conteng-Karpenter-Support-Release-Note.htm)
+- [KPO のドキュメント一覧（docs/guide）](https://github.com/oracle/karpenter-provider-oci/tree/main/docs/guide)
+  - `scheduling-labels.md` … `requirements` に使えるラベル一覧
+  - `ocinodeclass.md` … OCINodeClass の全パラメータ
+  - `advanced-use-cases.md` … Spot・キャパシティ予約・配置グループ
+- [Karpenter 公式（NodePool の概念）](https://karpenter.sh/docs/concepts/nodepools/)
