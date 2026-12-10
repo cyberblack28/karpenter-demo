@@ -88,13 +88,26 @@ kubectl get nodes -L karpenter.sh/nodepool
 > OCI コンソールで見ると、Compute のインスタンス一覧には出ますが、
 > **OKE のノードプールのノード数は増えません**。
 
-ノード側のラベルでも確認できます。
+NodeClaim とノードの対応はこちらで確認できます。
 
 ```bash
-kubectl get node <新ノード名> -o jsonpath='{.metadata.labels}' | tr ',' '\n' | grep -E "byon|karpenter"
+kubectl get nodeclaims -o custom-columns='NODECLAIM:.metadata.name,NODE:.status.nodeName,SHAPE:.metadata.labels.oci\.oraclecloud\.com/instance-shape,READY:.status.conditions[?(@.type=="Ready")].status'
+```
+
+> **ノード名 ≠ NodeClaim 名**です。NodeClaim は `default-xxxxx` ですが、OKE に登録される
+> ノード名は**インスタンスのプライベート IP**（例: `10.0.10.41`）になります。
+> `kubectl get node default-xxxxx` は `NotFound` になるので、上の `NODE` 列の値を使ってください。
+
+ノード側のラベルでも確認できます。NodeClaim からノード名を引くので手入力は不要です。
+
+```bash
+for n in $(kubectl get nodeclaims -o jsonpath='{.items[*].status.nodeName}'); do echo "=== $n ==="; kubectl get node $n -o jsonpath='{.metadata.labels}' | tr ',' '\n' | grep -E "byon|karpenter"; echo; done
 ```
 
 `oci.oraclecloud.com/node.info.byon=true` が付いていれば、マネージドノードプール外のノードです。
+
+> `kubectl get nodes` の `ROLES` 列でも見分けられます。
+> 既存の OKE ノードプールのノードは `node`、Karpenter の BYON ノードは `<none>` です。
 
 ### （応用）上限に当てるデモ
 
