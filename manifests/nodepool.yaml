@@ -38,6 +38,9 @@ spec:
     consolidateAfter: 1m
 
   # クラスタ全体でこの NodePool が確保できる上限（暴走防止の安全弁）
+  # テナンシのサービス制限（クォータ）に合わせて決めること。
+  # OCI のコンピュート制限は AD ごと。1 OCPU = 2 vCPU なので
+  # 空きが 4 コアなら cpu: 8 が上限の目安。
   limits:
-    cpu: 16
-    memory: 64Gi
+    cpu: 8
+    memory: 32Gi

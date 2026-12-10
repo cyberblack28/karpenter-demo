@@ -32,6 +32,60 @@ kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=100
 - **IAM 権限不足**：`manage instance-family` / `manage volume-family` /
   `manage virtual-network-family` が付いているか。
 - **サブネット/NSG の OCID 誤り**：`OCINodeClass` の値を再確認。
+- **サービス制限（クォータ）不足**：下記の「NodeClaim が `Unknown` のまま」を参照。
+
+## NodeClaim が `Unknown` のまま滞留する（★実際に遭遇した事例）
+
+`kubectl get nodeclaims` で **`NODE` 列が空**、**`READY` が `Unknown`** のまま
+数分以上動かない場合、**サービス制限（クォータ）不足**の可能性が高いです。
+
+```
+NAME            TYPE                             CAPACITY    ZONE              NODE   READY     AGE
+default-5qxql   VM.Standard.E4.Flex.2o.16g       on-demand   AP-SEOUL-1-AD-1          Unknown   8m40s
+default-c4dl5   VM.Standard.E4.Flex.1o.8g        on-demand   AP-SEOUL-1-AD-1          Unknown   8m40s
+```
+
+Karpenter は NodeClaim を作り `LaunchInstance` も呼んでいるのに、
+**OCI 側でインスタンスを起動できていない**状態です。
+
+### 確認
+
+**OCI のコンピュート制限は AD ごと**に設定されています。該当 AD の空きを確認します。
+
+```bash
+oci limits resource-availability get --service-name compute --limit-name standard-e4-core-count --compartment-id <compartment-ocid> --availability-domain <availability-domain> --query 'data.{available:available,quota:"effective-quota-value",used:used}'
+```
+
+実際に遭遇した例：
+
+```json
+{
+  "available": 1,
+  "effective-quota-value": 4.0,
+  "used": 3
+}
+```
+
+上限 4 コアに対し既存ノードで 3 コア使用済み、**空きは 1 コア**。
+Karpenter は 1 OCPU と 2 OCPU の計 3 コアを要求していたため起動できませんでした。
+
+> **`--region` の指定漏れに注意**
+> OCI CLI のデフォルトリージョンとクラスタのリージョンが違うと
+> `Invalid parameter 'availabilityDomain'` になります。`--region <region>` を付けてください。
+
+### 対処
+
+| # | 方法 | 即効性 |
+| --- | --- | --- |
+| 1 | 既存ノードプールを縮小して空きを作る | ⭕ 即時 |
+| 2 | 空きのある別シェイプに寄せる（シェイプごとにクォータは別枠） | ⭕ 即時 |
+| 3 | `inflate` の `cpu` 要求や `replicas` を下げる | ⭕ 即時 |
+| 4 | サービス制限の引き上げ申請 | ✕ 時間がかかる |
+| 5 | 空きのある AD / リージョンを使う | △ 要確認 |
+
+**予防策**：`NodePool` の `limits.cpu` を、クォータの空きコア数 × 2（vCPU 換算）以下にしておきます。
+NodePool の `requirements` に複数シェイプを列挙しておくと、KPO が制限超過を検知して
+別のシェイプにフォールバックします。
 
 ## ノードは起動したが `NotReady` のまま（★実際に遭遇した事例）
 

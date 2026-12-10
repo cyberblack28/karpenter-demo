@@ -54,10 +54,21 @@ kubectl apply -f manifests/nodepool.yaml
 | `requirements` (instance-shape) | `E5.Flex` / `E4.Flex` | 使ってよいシェイプ候補 |
 | `disruption.consolidationPolicy` | `WhenEmptyOrUnderutilized` | 空 or 低使用率のノードを統合して削減 |
 | `disruption.consolidateAfter` | `1m` | 1 分様子を見てから統合（デモ用に短め） |
-| `limits.cpu` | `16` | 暴走防止。この NodePool 全体で最大 16 CPU まで |
+| `limits.cpu` | `8` | 暴走防止。この NodePool 全体で最大 8 CPU（＝4 OCPU）まで |
 
 > **安全弁について**
 > `limits` は必ず入れておきます。設定ミスや想定外の Pod 増加でノードが無制限に増えるのを防ぎます。
+
+> **⚠️ 値はサービス制限（クォータ）に合わせること**
+> OCI のコンピュート制限は **AD ごと**に設定されています。
+> `1 OCPU = 2 vCPU` なので、**空きが 4 コアなら `limits.cpu` は `8`** が上限の目安です。
+>
+> ```bash
+> oci limits resource-availability get --service-name compute --limit-name standard-e4-core-count --compartment-id <compartment-ocid> --availability-domain <availability-domain> --query 'data.{available:available,quota:"effective-quota-value",used:used}'
+> ```
+>
+> ここがクォータを超えていると、Karpenter が NodeClaim を作っても
+> **インスタンスを起動できず `Unknown` のまま滞留**します（[99](99-troubleshooting.md) 参照）。
 
 ## 3. 作成確認
 
