@@ -264,10 +264,10 @@ vcn-native-ip-cni                   2         2         2       <none>
 | `vcn-native-ip-cni` | **VCN-Native Pod Networking** | **本記事の手順どおり**（セカンダリ VNIC が必須） |
 | `kube-flannel-ds` | **Flannel** | 後述の「Flannel の場合」を参照 |
 
-ノードプールの設定からも確認できます。
+ノードプールの設定からも確認できます（`cni-type` を見ます）。こちらは次の 2-4 で `NODEPOOL_ID` を設定したあとに実行してください。
 
 ```bash
-oci ce node-pool get --node-pool-id <node-pool-ocid> --query 'data."node-config-details"."node-pool-pod-network-option-details"'
+oci ce node-pool get --node-pool-id "$NODEPOOL_ID" --query 'data."node-config-details"."node-pool-pod-network-option-details"'
 ```
 
 VCN-Native の場合の出力例：
@@ -276,80 +276,103 @@ VCN-Native の場合の出力例：
 {
   "cni-type": "OCI_VCN_IP_NATIVE",
   "max-pods-per-node": 31,
+  "pod-nsg-ids": [],
   "pod-subnet-ids": ["ocid1.subnet.oc1..."]
 }
 ```
 
 ## 2-4. 使う値を環境変数に設定する
 
-本記事では、**マニフェストを `cat` で生成**します。先にここで環境変数を設定しておけば、以降はコピペだけで進められます。
+本記事では、**マニフェストを `cat` で生成**します。そのために必要な値を環境変数に入れますが、**OCID はすべてコマンドで導出できる**ので、手入力は不要です。
 
-| 環境変数 | 意味 | 取得場所 |
+| 環境変数 | 意味 | 取得元 |
 | --- | --- | --- |
-| `CLUSTER_OCID` | OKE クラスタの OCID | コンソール → Kubernetes Engine → クラスタ詳細 |
-| `CLUSTER_COMPARTMENT_ID` | クラスタのコンパートメント OCID | クラスタ詳細 |
-| `VCN_COMPARTMENT_ID` | VCN のコンパートメント OCID | ネットワーキング → VCN |
-| `APISERVER_IP` | API サーバーのプライベート IP | 下記コマンドで自動取得 |
-| `WORKER_SUBNET_OCID` | ワーカーノード用サブネット OCID | VCN → サブネット |
-| `WORKER_NSG_OCID` | ワーカーノード用 NSG OCID（任意） | VCN → NSG |
-| `POD_SUBNET_OCID` | **Pod 用サブネット OCID**（VCN-Native で必須） | 下記で取得 |
+| `CLUSTER_OCID` | OKE クラスタの OCID | **kubeconfig** |
+| `OCI_CLI_REGION` | クラスタのリージョン | CLUSTER_OCID から切り出し |
+| `CLUSTER_COMPARTMENT_ID` | クラスタのコンパートメント OCID | クラスタ |
+| `VCN_COMPARTMENT_ID` | VCN のコンパートメント OCID | クラスタ → VCN |
+| `WORKER_SUBNET_OCID` | ワーカーノード用サブネット OCID | 既存ノードプール |
+| `WORKER_NSG_OCID` | ワーカーノード用 NSG OCID（任意） | 既存ノードプール |
+| `POD_SUBNET_OCID` | Pod 用サブネット OCID（VCN-Native で必須） | 既存ノードプール |
+| `APISERVER_IP` | API サーバーのプライベート IP | クラスタ |
 
-`ocid1....` の部分をご自身の値に置き換えて実行してください。
+**起点は `kubectl` が向いているクラスタ**です。2-2 で `kubectl get nodes` が通っていれば、あとは順に実行するだけです。
 
-```bash
-export CLUSTER_OCID="ocid1.cluster.oc1...."
-export CLUSTER_COMPARTMENT_ID="ocid1.compartment.oc1...."
-export VCN_COMPARTMENT_ID="ocid1.compartment.oc1...."
-export WORKER_SUBNET_OCID="ocid1.subnet.oc1...."
-export WORKER_NSG_OCID="ocid1.networksecuritygroup.oc1...."
-```
-
-API サーバーの IP はクラスタから自動取得できます。
+### ① クラスタ OCID とリージョン（kubeconfig から）
 
 ```bash
-export APISERVER_IP=$(kubectl get endpoints kubernetes -o jsonpath='{.subsets[0].addresses[0].ip}') && echo "APISERVER_IP=$APISERVER_IP"
+export CLUSTER_OCID=$(kubectl config view --minify -o json | grep -o 'ocid1\.cluster\.[a-z0-9._-]*' | head -1)
+export OCI_CLI_REGION=$(echo "$CLUSTER_OCID" | cut -d. -f4)
+echo "CLUSTER_OCID=$CLUSTER_OCID"; echo "OCI_CLI_REGION=$OCI_CLI_REGION"
 ```
 
-### Pod サブネット OCID の調べ方
+:::note warn
+**`OCI_CLI_REGION` の設定は重要です。**
+OCI CLI のデフォルトリージョンとクラスタのリージョンが食い違っていると、以降のコマンドが
+別リージョンを見に行き、「0 件」や `Invalid parameter 'availabilityDomain'` といった
+**原因の分かりにくいエラー**になります。
 
-既存ノードプールの設定から取得するのが確実です。
+ここで OCID から切り出してセットしておけば、以降の `oci` コマンドは自動的に正しいリージョンを使います。
+:::
+
+### ② コンパートメントと VCN（クラスタから）
+
+```bash
+export CLUSTER_COMPARTMENT_ID=$(oci ce cluster get --cluster-id "$CLUSTER_OCID" --query 'data."compartment-id"' --raw-output)
+export VCN_ID=$(oci ce cluster get --cluster-id "$CLUSTER_OCID" --query 'data."vcn-id"' --raw-output)
+export VCN_COMPARTMENT_ID=$(oci network vcn get --vcn-id "$VCN_ID" --query 'data."compartment-id"' --raw-output)
+```
+
+### ③ サブネットと NSG（既存ノードプールから）
+
+まずノードプールを特定します。
+
+```bash
+export NODEPOOL_ID=$(oci ce node-pool list --compartment-id "$CLUSTER_COMPARTMENT_ID" --cluster-id "$CLUSTER_OCID" --query 'data[0].id' --raw-output)
+echo "NODEPOOL_ID=$NODEPOOL_ID"
+```
+
+:::note info
+ノードプールが**複数ある場合**は `data[0]`（1 つ目）が意図したものとは限りません。一覧で確認して選んでください。
 
 ```bash
 oci ce node-pool list --compartment-id "$CLUSTER_COMPARTMENT_ID" --cluster-id "$CLUSTER_OCID" --query 'data[].{name:name,id:id}' --output table
 ```
+:::
 
-上で得たノードプール OCID を使って、Pod サブネットを取得します。
-
-```bash
-oci ce node-pool get --node-pool-id <node-pool-ocid> --query 'data."node-config-details"."node-pool-pod-network-option-details"'
-```
-
-出力の **`pod-subnet-ids`** が目的の値です。
+ノードプールから 3 つの値を取り出します。
 
 ```bash
-export POD_SUBNET_OCID="ocid1.subnet.oc1...."
+export WORKER_SUBNET_OCID=$(oci ce node-pool get --node-pool-id "$NODEPOOL_ID" --query 'data."node-config-details"."placement-configs"[0]."subnet-id"' --raw-output)
+export WORKER_NSG_OCID=$(oci ce node-pool get --node-pool-id "$NODEPOOL_ID" --query 'data."node-config-details"."nsg-ids"[0]' --raw-output 2>/dev/null || true)
+export POD_SUBNET_OCID=$(oci ce node-pool get --node-pool-id "$NODEPOOL_ID" --query 'data."node-config-details"."node-pool-pod-network-option-details"."pod-subnet-ids"[0]' --raw-output)
 ```
 
 :::note info
-**`POD_SUBNET_OCID` は `WORKER_SUBNET_OCID` と同じ OCID でも問題ありません。**
-OKE ではワーカーと Pod で同一サブネットを使う構成が正式にサポートされています。既存ノードプールと同じ値を指定するのが最も確実です（検証環境も同一でした）。
+**`WORKER_NSG_OCID` は空でも問題ありません。** NSG を使わず、サブネットのセキュリティリストで
+制御している構成では空になります。その場合の扱いは 4-1 で自動的に処理されます。
 
-同じでよい場合は、こう設定できます。
+また `POD_SUBNET_OCID` が `WORKER_SUBNET_OCID` と**同じ OCID になることもあります**。
+OKE ではワーカーと Pod で同一サブネットを使う構成が正式にサポートされており、問題ありません
+（検証環境も同一でした）。ただしその場合、ノードと Pod で IP を食い合います
+（1 ノードあたりの消費 IP は `1 + ipCount`）。
+:::
+
+### ④ API サーバーの IP（クラスタから）
 
 ```bash
-export POD_SUBNET_OCID="$WORKER_SUBNET_OCID"
+export APISERVER_IP=$(kubectl get endpoints kubernetes -o jsonpath='{.subsets[0].addresses[0].ip}')
 ```
-
-ただし同一サブネットの場合、ノードと Pod で IP を食い合います。1 ノードあたりの消費 IP は `1 + ipCount` です。
-:::
 
 ### 設定内容の確認
 
-次に進む前に、**すべて埋まっていること**を確認してください。空の項目があるとマニフェスト生成に失敗します。
+次に進む前に、**`WORKER_NSG_OCID` 以外がすべて埋まっていること**を確認してください。
 
 ```bash
-for v in CLUSTER_OCID CLUSTER_COMPARTMENT_ID VCN_COMPARTMENT_ID APISERVER_IP WORKER_SUBNET_OCID WORKER_NSG_OCID POD_SUBNET_OCID; do printf '%-24s %s\n' "$v" "${!v:-★未設定}"; done
+for v in CLUSTER_OCID OCI_CLI_REGION CLUSTER_COMPARTMENT_ID VCN_ID VCN_COMPARTMENT_ID WORKER_SUBNET_OCID WORKER_NSG_OCID POD_SUBNET_OCID APISERVER_IP; do printf '%-26s %s\n' "$v" "${!v:-★未設定}"; done
 ```
+
+`★未設定` が出た場合は、その値を取得するコマンドでエラーが出ていないか確認してください。多くは **リージョン違い**か、**ノードプールの選択ミス**です。
 
 ## 2-5. IAM ポリシー
 
@@ -359,35 +382,34 @@ KPO は OCI API を叩いて**インスタンスやボリュームを作成／�
 
 コンソールの **アイデンティティ → ポリシー** で作成します。`namespace` / `service_account` は後の Helm インストール先と一致させる必要があります（本記事では両方 `karpenter`）。
 
+2-4 の環境変数から、**貼り付けるだけのポリシー文を出力**できます。コンパートメント名も自動取得します。
+
+```bash
+export COMPARTMENT_NAME=$(oci iam compartment get --compartment-id "$CLUSTER_COMPARTMENT_ID" --query 'data.name' --raw-output) && echo "COMPARTMENT_NAME=$COMPARTMENT_NAME"
 ```
-Allow any-user to manage instance-family in compartment <compartment-name> where all {
-  request.principal.type = 'workload',
-  request.principal.namespace = 'karpenter',
-  request.principal.service_account = 'karpenter',
-  request.principal.cluster_id = '<cluster-ocid>'
-}
 
-Allow any-user to manage volume-family in compartment <compartment-name> where all {
-  request.principal.type = 'workload',
-  request.principal.namespace = 'karpenter',
-  request.principal.service_account = 'karpenter',
-  request.principal.cluster_id = '<cluster-ocid>'
-}
+```bash
+for R in instance-family volume-family virtual-network-family; do cat <<EOF
 
-Allow any-user to manage virtual-network-family in compartment <compartment-name> where all {
+Allow any-user to manage $R in compartment $COMPARTMENT_NAME where all {
   request.principal.type = 'workload',
   request.principal.namespace = 'karpenter',
   request.principal.service_account = 'karpenter',
-  request.principal.cluster_id = '<cluster-ocid>'
+  request.principal.cluster_id = '$CLUSTER_OCID'
 }
+EOF
+done; cat <<EOF
 
-Allow any-user to inspect compartments in compartment <compartment-name> where all {
+Allow any-user to inspect compartments in compartment $COMPARTMENT_NAME where all {
   request.principal.type = 'workload',
   request.principal.namespace = 'karpenter',
   request.principal.service_account = 'karpenter',
-  request.principal.cluster_id = '<cluster-ocid>'
+  request.principal.cluster_id = '$CLUSTER_OCID'
 }
+EOF
 ```
+
+出力をそのままコンソールのポリシー文にコピーしてください。
 
 ### 新ノードがクラスタに参加するためのポリシー
 
@@ -395,16 +417,21 @@ Karpenter が作ったインスタンスが OKE に **Join** できるよう、�
 
 動的グループ（例：`kpo-nodes-dyn-grp`）のマッチングルール：
 
-```
-ALL {instance.compartment.id = '<compartment-ocid>'}
+```bash
+echo "ALL {instance.compartment.id = '$CLUSTER_COMPARTMENT_ID'}"
 ```
 
 ポリシー：
 
+```bash
+echo "Allow dynamic-group kpo-nodes-dyn-grp to {CLUSTER_JOIN} in compartment $COMPARTMENT_NAME where { target.cluster.id = '$CLUSTER_OCID' }"
 ```
-Allow dynamic-group kpo-nodes-dyn-grp to {CLUSTER_JOIN} in compartment <compartment-name>
-  where { target.cluster.id = '<cluster-ocid>' }
-```
+
+:::note alert
+**クラスタを作り直した場合は、`target.cluster.id` の更新を忘れないでください。**
+古いクラスタの OCID が残っていると、新しいノードは起動しても **OKE に Join できません**
+（`kubectl get nodes` に現れないまま、NodeClaim が滞留します）。
+:::
 
 :::note info
 ここまでで「**KPO が OCI インスタンスを作れる**」＋「**作ったノードが OKE に参加できる**」状態になります。権限不足は代表的なハマりどころなので、丁寧に確認しておくと後が楽です。
@@ -580,18 +607,21 @@ spec:
 EOF
 ```
 
+NSG を使っていない環境（`WORKER_NSG_OCID` が空）では、該当する 2 行を取り除きます。**空でなければ何も起きない**ので、そのまま実行して問題ありません。
+
+```bash
+[ -z "$WORKER_NSG_OCID" ] && sed -i '/networkSecurityGroupConfigs/,+1d' ocinodeclass.yaml; echo done
+```
+
 OCID が正しく展開されたか確認します。
 
 ```bash
 cat ocinodeclass.yaml
 ```
 
-:::note info
-**NSG を使わない場合**は、生成後にその 2 行を削除してください。
-
-```bash
-sed -i '/networkSecurityGroupConfigs/,+1d' ocinodeclass.yaml
-```
+:::note warn
+`subnetId:` の行が**空になっていないか**必ず確認してください。空のまま適用すると、
+`OCINodeClass` の `READY` が `False` になります（4-3 で検出できます）。
 :::
 
 適用します。
@@ -700,8 +730,10 @@ kubectl apply -f nodepool.yaml
 
 値は**テナンシのサービス制限（クォータ）に合わせて**決めます。OCI のコンピュート制限は **AD ごと**に設定されているため、空きコア数を確認しておくと確実です。
 
+全 AD の空きを一覧します（AD の一覧も自動取得します）。
+
 ```bash
-oci limits resource-availability get --service-name compute --limit-name standard-e4-core-count --compartment-id "$CLUSTER_COMPARTMENT_ID" --availability-domain <availability-domain> --query 'data.{available:available,quota:"effective-quota-value",used:used}'
+for AD in $(oci iam availability-domain list --compartment-id "$CLUSTER_COMPARTMENT_ID" --query 'data[].name' --raw-output | tr -d '[]", ' | grep -v '^$'); do printf '%-26s ' "$AD"; oci limits resource-availability get --service-name compute --limit-name standard-e4-core-count --compartment-id "$CLUSTER_COMPARTMENT_ID" --availability-domain "$AD" --query 'data.{available:available,quota:"effective-quota-value",used:used}'; done
 ```
 
 `1 OCPU = 2 vCPU` なので、**空きが 4 コアなら `limits.cpu` は `8`** が上限の目安です。ここがクォータを超えていると、Karpenter が NodeClaim を作っても**インスタンスを起動できず `Unknown` のまま滞留**します。
