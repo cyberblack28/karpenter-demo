@@ -57,7 +57,7 @@
     <text x="329.5" y="467" text-anchor="middle" font-size="11" fill="#0F766E">Pod</text>
     <rect x="369" y="450" width="55" height="24" rx="4" fill="#CCFBF1" stroke="#5EEAD4"/>
     <text x="396.5" y="467" text-anchor="middle" font-size="11" fill="#0F766E">Pod</text>
-    <text x="363" y="497" text-anchor="middle" font-size="11" fill="#64748B">VM.Standard.E5.Flex</text>
+    <text x="363" y="497" text-anchor="middle" font-size="11" fill="#64748B">VM.Standard.E4.Flex</text>
   </g>
   <g>
     <rect x="455" y="416" width="150" height="96" rx="8" fill="#F0FDFA" stroke="#0F9D8C" stroke-width="1.6"/>
