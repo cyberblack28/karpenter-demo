@@ -400,90 +400,124 @@ Karpenter が作るノードは **BYON（自己管理ノード）** です。起
 原因の分かりにくい状態になります。
 :::
 
-### ① KPO 本体のポリシー
-
-コンソールの **アイデンティティとセキュリティ → ポリシー** で作成します。`namespace` / `service_account` は後の Helm インストール先と一致させる必要があります（本記事では両方 `karpenter`）。
-
-2-4 の環境変数から、**貼り付けるだけのポリシー文を出力**できます。コンパートメント名も自動取得します。
+### 準備：名前と OCID を揃える
 
 ```bash
-export COMPARTMENT_NAME=$(oci iam compartment get --compartment-id "$CLUSTER_COMPARTMENT_ID" --query 'data.name' --raw-output) && echo "COMPARTMENT_NAME=$COMPARTMENT_NAME"
+export COMPARTMENT_NAME=$(oci iam compartment get --compartment-id "$CLUSTER_COMPARTMENT_ID" --query 'data.name' --raw-output)
+export TENANCY_OCID=$(grep -E '^tenancy' ~/.oci/config | head -1 | cut -d= -f2 | tr -d ' \r')
+export DYN_GROUP_NAME=kpo-nodes-dyn-grp
+echo "COMPARTMENT_NAME=$COMPARTMENT_NAME"; echo "DYN_GROUP_NAME=$DYN_GROUP_NAME"
+```
+
+:::note warn
+以降の作成には **IAM の管理権限（テナンシ管理者相当）** が必要です。権限が無い場合は `NotAuthorizedOrNotFound` になるので、出力された文をコンソールに貼る方法（各手順に併記）に切り替えてください。
+:::
+
+### ① 動的グループを作成
+
+ポリシーより先に作ります（ポリシーがこの名前を参照するため）。
+
+```bash
+oci iam dynamic-group create --name "$DYN_GROUP_NAME" --description "Karpenter provisioned nodes" --matching-rule "ALL {instance.compartment.id = '$CLUSTER_COMPARTMENT_ID'}"
+```
+
+:::note info
+**既に動的グループがある場合**は作成不要です。その名前を変数に入れて次へ進んでください。
+
+```bash
+oci iam dynamic-group list --compartment-id "$TENANCY_OCID" --all --query 'data[].{name:name,rule:"matching-rule"}' --output table
 ```
 
 ```bash
-for R in instance-family volume-family virtual-network-family; do cat <<EOF
-
-Allow any-user to manage $R in compartment $COMPARTMENT_NAME where all {
-  request.principal.type = 'workload',
-  request.principal.namespace = 'karpenter',
-  request.principal.service_account = 'karpenter',
-  request.principal.cluster_id = '$CLUSTER_OCID'
-}
-EOF
-done; cat <<EOF
-
-Allow any-user to inspect compartments in compartment $COMPARTMENT_NAME where all {
-  request.principal.type = 'workload',
-  request.principal.namespace = 'karpenter',
-  request.principal.service_account = 'karpenter',
-  request.principal.cluster_id = '$CLUSTER_OCID'
-}
-EOF
+export DYN_GROUP_NAME=<既存の動的グループ名>
 ```
 
-出力をそのままコンソールのポリシー文にコピーしてください。
-
-### ② 新ノードがクラスタに参加するためのポリシー
-
-**動的グループ**（＝対象インスタンスの集合）と、**それに CLUSTER_JOIN を許可するポリシー**をセットで作ります。
-
-**手順 1：動的グループを作成**
-
-コンソールの **アイデンティティとセキュリティ → ドメイン → （ドメインを選択）→ 動的グループ** で作成します。
-（ID ドメインを使っていないテナンシでは **アイデンティティとセキュリティ → 動的グループ**）
-
-名前を付け（例：`kpo-nodes-dyn-grp`）、マッチングルールに次を設定します。
+**コンソールで作る場合**は **アイデンティティとセキュリティ → ドメイン → （ドメイン選択）→ 動的グループ**
+（ID ドメイン未使用のテナンシでは **アイデンティティとセキュリティ → 動的グループ**）で、
+マッチングルールに次を設定します。
 
 ```bash
 echo "ALL {instance.compartment.id = '$CLUSTER_COMPARTMENT_ID'}"
 ```
 
-**手順 2：ポリシーを作成**
+**ID ドメインを使っているテナンシ**では `oci iam dynamic-group create` が通らないことがあります。
+その場合はコンソールで作成してください。
+:::
 
-**アイデンティティとセキュリティ → ポリシー** で作成します。
+### ② ポリシー文を生成
+
+①（KPO 本体）と②（CLUSTER_JOIN）をまとめて 1 つのポリシーにします。
 
 ```bash
-echo "Allow dynamic-group kpo-nodes-dyn-grp to {CLUSTER_JOIN} in compartment $COMPARTMENT_NAME where { target.cluster.id = '$CLUSTER_OCID' }"
+cat <<EOF > kpo-policy.json
+[
+  "Allow any-user to manage instance-family in compartment ${COMPARTMENT_NAME} where all {request.principal.type = 'workload', request.principal.namespace = 'karpenter', request.principal.service_account = 'karpenter', request.principal.cluster_id = '${CLUSTER_OCID}'}",
+  "Allow any-user to manage volume-family in compartment ${COMPARTMENT_NAME} where all {request.principal.type = 'workload', request.principal.namespace = 'karpenter', request.principal.service_account = 'karpenter', request.principal.cluster_id = '${CLUSTER_OCID}'}",
+  "Allow any-user to manage virtual-network-family in compartment ${COMPARTMENT_NAME} where all {request.principal.type = 'workload', request.principal.namespace = 'karpenter', request.principal.service_account = 'karpenter', request.principal.cluster_id = '${CLUSTER_OCID}'}",
+  "Allow any-user to inspect compartments in compartment ${COMPARTMENT_NAME} where all {request.principal.type = 'workload', request.principal.namespace = 'karpenter', request.principal.service_account = 'karpenter', request.principal.cluster_id = '${CLUSTER_OCID}'}",
+  "Allow dynamic-group ${DYN_GROUP_NAME} to {CLUSTER_JOIN} in compartment ${COMPARTMENT_NAME}"
+]
+EOF
+```
+
+中身を確認します。**コンソールで作る場合も、この出力をそのまま貼れます。**
+
+```bash
+cat kpo-policy.json
 ```
 
 :::note info
-**`where { target.cluster.id = ... }` は省略できます。**
+**最後の行（CLUSTER_JOIN）について**
 
-| 書き方 | 対象 | 向き・不向き |
+`where { target.cluster.id = ... }` を**付けていません**。
+
+| 書き方 | 対象 | 向き |
 | --- | --- | --- |
-| `where` **あり**（上記） | そのクラスタのみ | **本番向け**。権限が最小 |
-| `where` **なし** | コンパートメント内の全クラスタ | **検証向け**。クラスタを作り直しても書き換え不要 |
+| `where` **なし**（本記事） | コンパートメント内の全クラスタ | **検証向け**。クラスタを作り直しても書き換え不要 |
+| `where` **あり** | そのクラスタのみ | **本番向け**。権限が最小 |
 
-`where` なしの例：
+本番では次の形に差し替えてください。
 
 ```bash
-echo "Allow dynamic-group kpo-nodes-dyn-grp to {CLUSTER_JOIN} in compartment $COMPARTMENT_NAME"
+echo "Allow dynamic-group $DYN_GROUP_NAME to {CLUSTER_JOIN} in compartment $COMPARTMENT_NAME where { target.cluster.id = '$CLUSTER_OCID' }"
 ```
 
-検証環境でクラスタを何度も作り直すなら、`where` なしの方が運用が楽です。
+**既に CLUSTER_JOIN ポリシーを持っている場合**は、`kpo-policy.json` から最後の 1 行を削ってください（重複を避けるため）。
+:::
+
+### ③ ポリシーを作成
+
+**テナンシ（ルート）に作成**します。ポリシー文が `in compartment <名前>` の形なので、その親にアタッチする必要があります。
+
+```bash
+oci iam policy create --compartment-id "$TENANCY_OCID" --name kpo-karpenter-policy --description "Policies for Karpenter Provider for OCI" --statements file://kpo-policy.json
+```
+
+作成結果を確認します。
+
+```bash
+oci iam policy list --compartment-id "$TENANCY_OCID" --all --query "data[?name=='kpo-karpenter-policy'].statements | [0]" --output json
+```
+
+:::note alert
+**既存ポリシーの「上書き」は避けてください。**
+
+`oci iam policy update --statements` は**追記ではなく全置換**です。既存ポリシーに Karpenter と無関係な文が含まれていた場合、**その権限も消えます**。
+
+OCI のポリシーは**複数あっても権限は加算される**ので、**別名で新規作成する**のが安全です
+（本手順もその方針です）。同名が既にある場合は `kpo-karpenter-policy-2` などに変えてください。
 :::
 
 :::note alert
 **`where` ありで作った場合、クラスタを作り直したら `target.cluster.id` の更新が必須です。**
-古い OCID が残っていると、新しいノードは起動しても **OKE に Join できません**
+同じことが**KPO 本体の `request.principal.cluster_id`** にも当てはまります。
+古い OCID が残っていると、ノードは起動しても **OKE に Join できません**
 （`kubectl get nodes` に現れないまま、NodeClaim が `Unknown` のまま滞留します）。
-
-同じことが**①のポリシーの `request.principal.cluster_id`** にも当てはまります。
 :::
 
-### 既存のポリシーを確認する（作成済みの場合）
+### 既存のポリシーを確認する
 
-すでにポリシーがある環境では、**現在のクラスタを指しているか**を確認すれば十分です。
+作成後の確認にも、**すでにポリシーがある環境でそのまま使えるかの判断**にも使えます。ポイントは **現在のクラスタを指しているか**です。
 
 ```bash
 oci iam policy list --compartment-id "$CLUSTER_COMPARTMENT_ID" --all --query 'data[].statements[]' --raw-output 2>/dev/null | grep -iE 'karpenter|CLUSTER_JOIN|workload' | while read -r s; do case "$s" in *"$CLUSTER_OCID"*) echo "[OK]     $s" ;; *ocid1.cluster*) echo "[要更新] $s" ;; *) echo "[OCID非依存] $s" ;; esac; done
@@ -498,7 +532,6 @@ oci iam policy list --compartment-id "$CLUSTER_COMPARTMENT_ID" --all --query 'da
 動的グループが**インスタンスを拾えているか**も確認しておくと確実です。
 
 ```bash
-export TENANCY_OCID=$(grep -E '^tenancy' ~/.oci/config | head -1 | cut -d= -f2 | tr -d ' \r')
 oci iam dynamic-group list --compartment-id "$TENANCY_OCID" --all --query 'data[].{name:name,rule:"matching-rule"}' --output table
 ```
 
