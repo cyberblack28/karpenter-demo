@@ -386,18 +386,9 @@ for v in CLUSTER_OCID OCI_CLI_REGION CLUSTER_COMPARTMENT_ID VCN_ID VCN_COMPARTME
 :::note info
 **なぜ②が要るのか（既存ノードプールは動いているのに）**
 
-Karpenter が作るノードは **BYON（自己管理ノード）** です。起動時にインスタンス自身が
-`/etc/oke/oke-install.sh` を実行し、**自分でクラスタに登録しにいきます**。
-そのため「このインスタンスは参加してよい」という認可が別途必要になります。
+Karpenter が作るノードは **BYON（自己管理ノード）** です。起動時にインスタンス自身が `/etc/oke/oke-install.sh` を実行し、**自分でクラスタに登録しにいきます**。そのため「このインスタンスは参加してよい」という認可が別途必要になります。
 
-| ノードの種類 | Join のしかた | ②のポリシー |
-| --- | --- | --- |
-| マネージドノードプール | **OKE サービスが代行** | **不要** |
-| Karpenter ノード（BYON） | **インスタンス自身**が登録 | **必須** |
-
-既存ノードプールが問題なく動いているのは、OKE が内部で面倒を見ているためです。
-②が無いと、**インスタンスは起動するのに `kubectl get nodes` に出てこない**という、
-原因の分かりにくい状態になります。
+マネージドノードプールのノードは **OKE サービスが代行して登録**してくれるので、この権限は要りません。既存ノードプールが問題なく動いているのはそのためです。②が無いと、**インスタンスは起動するのに `kubectl get nodes` に出てこない**という、原因の分かりにくい状態になります。
 :::
 
 ### 準備：名前と変数を揃える
@@ -419,7 +410,7 @@ oci iam dynamic-group create --name "$DYN_GROUP_NAME" --description "Karpenter p
 
 ### ② ポリシーを作成
 
-まずポリシー文を生成します。①②の権限をまとめて 1 つのポリシーにします。
+ポリシー文を生成します。①②の権限をまとめて 1 つのポリシーにします。
 
 ```bash
 cat <<EOF > kpo-policy.json
@@ -448,27 +439,20 @@ oci iam policy list --compartment-id "$TENANCY_OCID" --all --query "data[?name==
 
 5 つの文が返ってくれば完了です。
 
-:::note warn
-**`NotAuthorizedOrNotFound` になる場合**
-
-作成には **IAM の管理権限（テナンシ管理者相当）** が必要です。権限が無い場合は、次のいずれかで対応してください。
-
-- **自分のコンパートメントに作成する**：`--compartment-id "$CLUSTER_COMPARTMENT_ID"` に変える
-- **コンソールで作成する**：`cat kpo-policy.json` の中身を **アイデンティティとセキュリティ → ポリシー** に貼る
-- **管理者に依頼する**：生成した `kpo-policy.json` を渡せば済みます
-
-また、**アイデンティティ・ドメイン**を使っているテナンシでは `oci iam dynamic-group create` が通らないことがあります。その場合は **アイデンティティとセキュリティ → ドメイン → （ドメイン選択）→ 動的グループ** で、上と同じマッチングルールを設定してください。
-:::
-
 :::note alert
-**クラスタを作り直したら、ポリシー内の `cluster_id` の更新が必要です。**
+**クラスタを作り直したら、ポリシー内の `cluster_id` を更新してください。**
 古い OCID のままだと、ノードは起動しても **OKE に Join できません**（`kubectl get nodes` に現れないまま、NodeClaim が `Unknown` のまま滞留します）。
-
-なお本記事の `CLUSTER_JOIN` は、検証しやすさを優先して対象クラスタを限定していません。本番では `where { target.cluster.id = '<cluster-ocid>' }` を付けて絞り込んでください。
 :::
 
 :::note info
-ここまでで「**KPO が OCI インスタンスを作れる**」＋「**作ったノードが OKE に参加できる**」状態になります。権限不足は代表的なハマりどころなので、丁寧に確認しておくと後が楽です。
+**うまくいかない場合**
+
+`NotAuthorizedOrNotFound` になる場合は IAM の管理権限が不足しています。権限が無い環境での代替手段（自分のコンパートメントへの作成、コンソールでの作成、ID ドメイン利用時の注意など）は [トラブルシューティング](https://github.com/cyberblack28/karpenter-demo/blob/main/docs/99-troubleshooting.md) にまとめています。
+
+ポリシーの詳細や他の構成パターンは公式ドキュメントを参照してください。
+
+- [Configure IAM Policies（KPO 公式）](https://github.com/oracle/karpenter-provider-oci/blob/main/docs/guide/configure-iam-policies.md)
+- [Karpenter Provider for OCI (KPO) の使用](https://docs.oracle.com/ja-jp/iaas/Content/ContEng/Tasks/conteng-kpo.htm)
 :::
 
 ---
