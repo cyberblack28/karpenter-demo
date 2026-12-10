@@ -376,11 +376,33 @@ for v in CLUSTER_OCID OCI_CLI_REGION CLUSTER_COMPARTMENT_ID VCN_ID VCN_COMPARTME
 
 ## 2-5. IAM ポリシー
 
-KPO は OCI API を叩いて**インスタンスやボリュームを作成／削除**します。そのための権限を **ワークロードアイデンティティ（Workload Identity）** で付与します。
+ここで作るのは **2 種類**です。役割が違うので、両方必要です。
 
-### KPO 本体のポリシー
+| # | 誰に与える権限か | 何ができるようになるか |
+| --- | --- | --- |
+| **①** | **karpenter Pod**（ワークロードアイデンティティ） | OCI API を叩いて**インスタンスを作成／削除**する |
+| **②** | **Karpenter が作ったインスタンス**（インスタンスプリンシパル） | 自分自身を **OKE クラスタに登録（Join）** する |
 
-コンソールの **アイデンティティ → ポリシー** で作成します。`namespace` / `service_account` は後の Helm インストール先と一致させる必要があります（本記事では両方 `karpenter`）。
+:::note info
+**なぜ②が要るのか（既存ノードプールは動いているのに）**
+
+Karpenter が作るノードは **BYON（自己管理ノード）** です。起動時にインスタンス自身が
+`/etc/oke/oke-install.sh` を実行し、**自分でクラスタに登録しにいきます**。
+そのため「このインスタンスは参加してよい」という認可が別途必要になります。
+
+| ノードの種類 | Join のしかた | ②のポリシー |
+| --- | --- | --- |
+| マネージドノードプール | **OKE サービスが代行** | **不要** |
+| Karpenter ノード（BYON） | **インスタンス自身**が登録 | **必須** |
+
+既存ノードプールが問題なく動いているのは、OKE が内部で面倒を見ているためです。
+②が無いと、**インスタンスは起動するのに `kubectl get nodes` に出てこない**という、
+原因の分かりにくい状態になります。
+:::
+
+### ① KPO 本体のポリシー
+
+コンソールの **アイデンティティとセキュリティ → ポリシー** で作成します。`namespace` / `service_account` は後の Helm インストール先と一致させる必要があります（本記事では両方 `karpenter`）。
 
 2-4 の環境変数から、**貼り付けるだけのポリシー文を出力**できます。コンパートメント名も自動取得します。
 
@@ -411,27 +433,76 @@ EOF
 
 出力をそのままコンソールのポリシー文にコピーしてください。
 
-### 新ノードがクラスタに参加するためのポリシー
+### ② 新ノードがクラスタに参加するためのポリシー
 
-Karpenter が作ったインスタンスが OKE に **Join** できるよう、動的グループとポリシーを作成します。
+**動的グループ**（＝対象インスタンスの集合）と、**それに CLUSTER_JOIN を許可するポリシー**をセットで作ります。
 
-動的グループ（例：`kpo-nodes-dyn-grp`）のマッチングルール：
+**手順 1：動的グループを作成**
+
+コンソールの **アイデンティティとセキュリティ → ドメイン → （ドメインを選択）→ 動的グループ** で作成します。
+（ID ドメインを使っていないテナンシでは **アイデンティティとセキュリティ → 動的グループ**）
+
+名前を付け（例：`kpo-nodes-dyn-grp`）、マッチングルールに次を設定します。
 
 ```bash
 echo "ALL {instance.compartment.id = '$CLUSTER_COMPARTMENT_ID'}"
 ```
 
-ポリシー：
+**手順 2：ポリシーを作成**
+
+**アイデンティティとセキュリティ → ポリシー** で作成します。
 
 ```bash
 echo "Allow dynamic-group kpo-nodes-dyn-grp to {CLUSTER_JOIN} in compartment $COMPARTMENT_NAME where { target.cluster.id = '$CLUSTER_OCID' }"
 ```
 
-:::note alert
-**クラスタを作り直した場合は、`target.cluster.id` の更新を忘れないでください。**
-古いクラスタの OCID が残っていると、新しいノードは起動しても **OKE に Join できません**
-（`kubectl get nodes` に現れないまま、NodeClaim が滞留します）。
+:::note info
+**`where { target.cluster.id = ... }` は省略できます。**
+
+| 書き方 | 対象 | 向き・不向き |
+| --- | --- | --- |
+| `where` **あり**（上記） | そのクラスタのみ | **本番向け**。権限が最小 |
+| `where` **なし** | コンパートメント内の全クラスタ | **検証向け**。クラスタを作り直しても書き換え不要 |
+
+`where` なしの例：
+
+```bash
+echo "Allow dynamic-group kpo-nodes-dyn-grp to {CLUSTER_JOIN} in compartment $COMPARTMENT_NAME"
+```
+
+検証環境でクラスタを何度も作り直すなら、`where` なしの方が運用が楽です。
 :::
+
+:::note alert
+**`where` ありで作った場合、クラスタを作り直したら `target.cluster.id` の更新が必須です。**
+古い OCID が残っていると、新しいノードは起動しても **OKE に Join できません**
+（`kubectl get nodes` に現れないまま、NodeClaim が `Unknown` のまま滞留します）。
+
+同じことが**①のポリシーの `request.principal.cluster_id`** にも当てはまります。
+:::
+
+### 既存のポリシーを確認する（作成済みの場合）
+
+すでにポリシーがある環境では、**現在のクラスタを指しているか**を確認すれば十分です。
+
+```bash
+oci iam policy list --compartment-id "$CLUSTER_COMPARTMENT_ID" --all --query 'data[].statements[]' --raw-output 2>/dev/null | grep -iE 'karpenter|CLUSTER_JOIN|workload' | while read -r s; do case "$s" in *"$CLUSTER_OCID"*) echo "[OK]     $s" ;; *ocid1.cluster*) echo "[要更新] $s" ;; *) echo "[OCID非依存] $s" ;; esac; done
+```
+
+| 表示 | 意味 |
+| --- | --- |
+| `[OK]` | 現在のクラスタ OCID を参照 → **作業不要** |
+| `[要更新]` | **別のクラスタ OCID** を参照 → 書き換えが必要 |
+| `[OCID非依存]` | `where` 無しなど → **作り直しの影響を受けない** |
+
+動的グループが**インスタンスを拾えているか**も確認しておくと確実です。
+
+```bash
+export TENANCY_OCID=$(grep -E '^tenancy' ~/.oci/config | head -1 | cut -d= -f2 | tr -d ' \r')
+oci iam dynamic-group list --compartment-id "$TENANCY_OCID" --all --query 'data[].{name:name,rule:"matching-rule"}' --output table
+```
+
+ルールに **`instance.compartment.id = ...`** のような**インスタンスを対象にした条件**が入っていれば OK です。
 
 :::note info
 ここまでで「**KPO が OCI インスタンスを作れる**」＋「**作ったノードが OKE に参加できる**」状態になります。権限不足は代表的なハマりどころなので、丁寧に確認しておくと後が楽です。
