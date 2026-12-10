@@ -226,7 +226,9 @@ karpenter コントローラー Pod  ← 実行者
 そして **既存の管理対象ノードプールが最低 1 つ必要**です。
 
 :::note warn
-KPO コントローラー（karpenter Pod）を動かす「土台」が必要なためです。ここは**小さめのノード 1〜2 台**（例：`VM.Standard.E5.Flex` / OCPU 1〜2）で十分です。
+KPO コントローラー（karpenter Pod）を動かす「土台」が必要なためです。ここは**小さめのノード 2 台**（例：`VM.Standard.E4.Flex` / 1 OCPU・8 GB）で十分です。
+
+**2 台必要な理由**は、karpenter がデフォルト 2 レプリカで、Pod アンチアフィニティにより**別々のノードに分散する**ためです。1 台だと片方が Pending のままになります（`replicas: 1` にすれば 1 台でも可）。
 
 このノードプールは、以降のチュートリアルで**自動追加されるノードとは別物**です。混同しやすいので意識しておいてください。
 :::
@@ -655,7 +657,6 @@ spec:
         - key: oci.oraclecloud.com/instance-shape
           operator: In
           values:
-            - VM.Standard.E5.Flex
             - VM.Standard.E4.Flex
 
   disruption:
@@ -689,7 +690,7 @@ kubectl apply -f nodepool.yaml
 | 設定 | 値 | 意味 |
 | --- | --- | --- |
 | `requirements`（capacity-type） | `on-demand` | オンデマンドのみ |
-| `requirements`（instance-shape） | `E5.Flex` / `E4.Flex` | 使ってよいシェイプ候補 |
+| `requirements`（instance-shape） | `E4.Flex` | 使ってよいシェイプ候補（増やす場合はここに追記） |
 | `disruption.consolidationPolicy` | `WhenEmptyOrUnderutilized` | 空 or 低使用率のノードを統合 |
 | `disruption.consolidateAfter` | `1m` | 1 分様子を見てから統合（チュートリアル用に短め） |
 | `limits.cpu` | `8` | この NodePool 全体で最大 8 CPU（＝4 OCPU）まで |
@@ -711,13 +712,15 @@ oci limits resource-availability get --service-name compute --limit-name standar
 ここは理解しておくと後で効いてきます。
 
 ```
-nodepool.yaml   : シェイプの種類（E5.Flex / E4.Flex）    … 2 通り
+nodepool.yaml     : シェイプの種類（E4.Flex）           … 1 通り
 ocinodeclass.yaml : サイズ（1 OCPU/8GB, 2 OCPU/16GB）  … 2 通り
                                               ↓
-                               2 × 2 = 4 通りから選択
+                               1 × 2 = 2 通りから選択
 ```
 
-Karpenter はこの範囲内で、Pod の要求に合うものを選びます。同じことを Cluster Autoscaler でやるには**ノードグループを 4 つ**作る必要があります。
+Karpenter はこの範囲内で、Pod の要求に合うものを選びます。
+
+ここで `nodepool.yaml` に `VM.Standard.E5.Flex` を**1 行足すだけ**で、選択肢は `2 × 2 = 4 通り`に増えます。同じことを Cluster Autoscaler でやるには、**ノードグループを 4 つ**作る必要があります。この差が、ワークロードが多様になるほど効いてきます。
 
 ## 4-3. 作成確認
 

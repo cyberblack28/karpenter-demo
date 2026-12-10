@@ -51,7 +51,7 @@ kubectl apply -f manifests/nodepool.yaml
 | 設定 | 値 | 意味 |
 | --- | --- | --- |
 | `requirements` (capacity-type) | `on-demand` | オンデマンドのみ（Spot は使わない） |
-| `requirements` (instance-shape) | `E5.Flex` / `E4.Flex` | 使ってよいシェイプ候補 |
+| `requirements` (instance-shape) | `E4.Flex` | 使ってよいシェイプ候補（増やす場合はここに追記） |
 | `disruption.consolidationPolicy` | `WhenEmptyOrUnderutilized` | 空 or 低使用率のノードを統合して削減 |
 | `disruption.consolidateAfter` | `1m` | 1 分様子を見てから統合（デモ用に短め） |
 | `limits.cpu` | `8` | 暴走防止。この NodePool 全体で最大 8 CPU（＝4 OCPU）まで |

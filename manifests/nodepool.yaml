@@ -23,10 +23,11 @@ spec:
           values:
             - on-demand
         # 使ってよいシェイプの候補
+        # 候補を増やしたい場合はここに行を足す（例: VM.Standard.E5.Flex）。
+        # ただしシェイプごとにサービス制限（クォータ）が別枠な点に注意。
         - key: oci.oraclecloud.com/instance-shape
           operator: In
           values:
-            - VM.Standard.E5.Flex
             - VM.Standard.E4.Flex
 
   # スケールイン（不要ノードの削除・統合）の挙動
