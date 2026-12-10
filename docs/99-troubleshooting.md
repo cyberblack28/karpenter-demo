@@ -16,6 +16,72 @@ kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=100
   kubectl get endpoints kubernetes -o jsonpath='{.subsets[0].addresses[0].ip}'
   ```
 
+## IAM ポリシーまわりの確認・運用
+
+### 既存ポリシーが現在のクラスタを指しているか確認する
+
+クラスタを作り直したあとは、ポリシー内の OCID が古いままのことがあります。
+`[要更新]` が出たら書き換えが必要です。
+
+```bash
+oci iam policy list --compartment-id "$CLUSTER_COMPARTMENT_ID" --all --query 'data[].statements[]' --raw-output 2>/dev/null | grep -iE 'karpenter|CLUSTER_JOIN|workload' | while read -r s; do case "$s" in *"$CLUSTER_OCID"*) echo "[OK]     $s" ;; *ocid1.cluster*) echo "[要更新] $s" ;; *) echo "[OCID非依存] $s" ;; esac; done
+```
+
+| 表示 | 意味 |
+| --- | --- |
+| `[OK]` | 現在のクラスタ OCID を参照 → **作業不要** |
+| `[要更新]` | **別のクラスタ OCID** を参照 → 書き換えが必要 |
+| `[OCID非依存]` | `where` 無しなど → **作り直しの影響を受けない** |
+
+### 動的グループがインスタンスを拾えているか確認する
+
+名前が `member-` で始まるものなど、**ユーザーを対象にした動的グループ**だと
+Karpenter が作るインスタンスを拾えません。
+
+```bash
+export TENANCY_OCID=$(grep -E '^tenancy' ~/.oci/config | head -1 | cut -d= -f2 | tr -d ' \r')
+oci iam dynamic-group list --compartment-id "$TENANCY_OCID" --all --query 'data[].{name:name,rule:"matching-rule"}' --output table
+```
+
+| ルールの例 | 判定 |
+| --- | --- |
+| `ALL {instance.compartment.id = 'ocid1.compartment...'}` | ⭕ インスタンス対象 |
+| `ANY {resource.type = 'user'...}` など | ❌ インスタンスを拾わない |
+
+### 既存ポリシーを「上書き」しないこと
+
+`oci iam policy update --statements` は **追記ではなく全置換**です。
+既存ポリシーに Karpenter と無関係な文が含まれていた場合、**その権限も消えます**。
+
+OCI のポリシーは**複数あっても権限が加算される**ので、**別名で新規作成する**のが安全です。
+
+どうしても既存を更新する場合は、必ずバックアップを取ってマージします。
+
+```bash
+oci iam policy get --policy-id "$POLICY_ID" --query 'data.statements' --output json > policy-backup.json
+jq -s 'add | unique' policy-backup.json kpo-policy.json > policy-merged.json && cat policy-merged.json
+oci iam policy update --policy-id "$POLICY_ID" --statements file://policy-merged.json --force
+```
+
+戻す場合：
+
+```bash
+oci iam policy update --policy-id "$POLICY_ID" --statements file://policy-backup.json --force
+```
+
+### 権限が無い環境（`NotAuthorizedOrNotFound`）
+
+ポリシー／動的グループの作成には **IAM の管理権限（テナンシ管理者相当）** が必要です。
+企業テナンシで特定コンパートメントのみ権限がある場合などは、次のいずれかで対応します。
+
+- 自分のコンパートメントに作成する（`--compartment-id "$CLUSTER_COMPARTMENT_ID"`）
+- 生成した `kpo-policy.json` の中身をコンソールに貼る
+- テナンシ管理者に `kpo-policy.json` を渡して依頼する
+
+**アイデンティティ・ドメイン**を使っているテナンシでは `oci iam dynamic-group create` が
+通らないことがあります。その場合はコンソール
+（**アイデンティティとセキュリティ → ドメイン → （ドメイン選択）→ 動的グループ**）で作成してください。
+
 ## Pod は Pending のままでノードが増えない
 
 ```bash
