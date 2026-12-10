@@ -278,56 +278,76 @@ VCN-Native の場合の出力例：
 }
 ```
 
-## 2-4. 使う値を先に集めておく
+## 2-4. 使う値を環境変数に設定する
 
-以降の YAML・コマンドで使います。**先にメモしておくとスムーズです。**
+本記事では、**マニフェストを `cat` で生成**します。先にここで環境変数を設定しておけば、以降はコピペだけで進められます。
 
-| プレースホルダー | 意味 | 取得場所 |
+| 環境変数 | 意味 | 取得場所 |
 | --- | --- | --- |
-| `<cluster-ocid>` | OKE クラスタの OCID | コンソール → Kubernetes Engine → クラスタ詳細 |
-| `<cluster-compartment-id>` | クラスタのコンパートメント OCID | クラスタ詳細 |
-| `<vcn-compartment-id>` | VCN のコンパートメント OCID | ネットワーキング → VCN |
-| `<apiserver-private-ip>` | API サーバーのプライベート IP | 下記コマンド |
-| `<worker-subnet-ocid>` | ワーカーノード用サブネット OCID | VCN → サブネット |
-| `<worker-nsg-ocid>` | ワーカーノード用 NSG OCID（任意） | VCN → NSG |
-| `<pod-subnet-ocid>` | **Pod 用サブネット OCID**（VCN-Native で必須） | 下記コマンド |
+| `CLUSTER_OCID` | OKE クラスタの OCID | コンソール → Kubernetes Engine → クラスタ詳細 |
+| `CLUSTER_COMPARTMENT_ID` | クラスタのコンパートメント OCID | クラスタ詳細 |
+| `VCN_COMPARTMENT_ID` | VCN のコンパートメント OCID | ネットワーキング → VCN |
+| `APISERVER_IP` | API サーバーのプライベート IP | 下記コマンドで自動取得 |
+| `WORKER_SUBNET_OCID` | ワーカーノード用サブネット OCID | VCN → サブネット |
+| `WORKER_NSG_OCID` | ワーカーノード用 NSG OCID（任意） | VCN → NSG |
+| `POD_SUBNET_OCID` | **Pod 用サブネット OCID**（VCN-Native で必須） | 下記で取得 |
 
-API サーバーのプライベート IP：
+`ocid1....` の部分をご自身の値に置き換えて実行してください。
 
 ```bash
-kubectl get endpoints kubernetes -o jsonpath='{.subsets[0].addresses[0].ip}'
+export CLUSTER_OCID="ocid1.cluster.oc1...."
+export CLUSTER_COMPARTMENT_ID="ocid1.compartment.oc1...."
+export VCN_COMPARTMENT_ID="ocid1.compartment.oc1...."
+export WORKER_SUBNET_OCID="ocid1.subnet.oc1...."
+export WORKER_NSG_OCID="ocid1.networksecuritygroup.oc1...."
+```
+
+API サーバーの IP はクラスタから自動取得できます。
+
+```bash
+export APISERVER_IP=$(kubectl get endpoints kubernetes -o jsonpath='{.subsets[0].addresses[0].ip}') && echo "APISERVER_IP=$APISERVER_IP"
 ```
 
 ### Pod サブネット OCID の調べ方
 
-既存ノードプールの設定から取得するのが確実です。3 ステップで取れます。
+既存ノードプールの設定から取得するのが確実です。
 
 ```bash
-# ① クラスタ OCID
-oci ce cluster list --compartment-id <cluster-compartment-id> \
-  --query 'data[].{name:name,id:id,state:"lifecycle-state"}' --output table
+oci ce node-pool list --compartment-id "$CLUSTER_COMPARTMENT_ID" --cluster-id "$CLUSTER_OCID" --query 'data[].{name:name,id:id}' --output table
 ```
 
-```bash
-# ② ノードプール OCID
-oci ce node-pool list --compartment-id <cluster-compartment-id> --cluster-id <cluster-ocid> \
-  --query 'data[].{name:name,id:id}' --output table
-```
+上で得たノードプール OCID を使って、Pod サブネットを取得します。
 
 ```bash
-# ③ Pod サブネット OCID（本命）
-oci ce node-pool get --node-pool-id <node-pool-ocid> \
-  --query 'data."node-config-details"."node-pool-pod-network-option-details"'
+oci ce node-pool get --node-pool-id <node-pool-ocid> --query 'data."node-config-details"."node-pool-pod-network-option-details"'
 ```
 
 出力の **`pod-subnet-ids`** が目的の値です。
 
+```bash
+export POD_SUBNET_OCID="ocid1.subnet.oc1...."
+```
+
 :::note info
-**`<pod-subnet-ocid>` は `<worker-subnet-ocid>` と同じ OCID でも問題ありません。**
+**`POD_SUBNET_OCID` は `WORKER_SUBNET_OCID` と同じ OCID でも問題ありません。**
 OKE ではワーカーと Pod で同一サブネットを使う構成が正式にサポートされています。既存ノードプールと同じ値を指定するのが最も確実です（検証環境も同一でした）。
+
+同じでよい場合は、こう設定できます。
+
+```bash
+export POD_SUBNET_OCID="$WORKER_SUBNET_OCID"
+```
 
 ただし同一サブネットの場合、ノードと Pod で IP を食い合います。1 ノードあたりの消費 IP は `1 + ipCount` です。
 :::
+
+### 設定内容の確認
+
+次に進む前に、**すべて埋まっていること**を確認してください。空の項目があるとマニフェスト生成に失敗します。
+
+```bash
+for v in CLUSTER_OCID CLUSTER_COMPARTMENT_ID VCN_COMPARTMENT_ID APISERVER_IP WORKER_SUBNET_OCID WORKER_NSG_OCID POD_SUBNET_OCID; do printf '%-24s %s\n' "$v" "${!v:-★未設定}"; done
+```
 
 ## 2-5. IAM ポリシー
 
@@ -407,17 +427,27 @@ helm search repo karpenter-provider-oci/karpenter --versions
 
 ## 3-2. values.yaml を作成
 
-```yaml:values.yaml
+2-4 で設定した環境変数が展開されるので、**そのまま実行**できます。
+
+```bash
+cat <<EOF > values.yaml
 settings:
-  clusterCompartmentId: "<cluster-compartment-id>"
-  vcnCompartmentId: "<vcn-compartment-id>"
+  clusterCompartmentId: "${CLUSTER_COMPARTMENT_ID}"
+  vcnCompartmentId: "${VCN_COMPARTMENT_ID}"
   # VCN-Native Pod Networking の場合は true
   ociVcnIpNative: true
   # API サーバーのプライベート IP
-  apiserverEndpoint: "<apiserver-private-ip>"
+  apiserverEndpoint: "${APISERVER_IP}"
 
 # 困ったときは debug にすると原因を追いやすい
 logLevel: info
+EOF
+```
+
+生成された内容を確認します。
+
+```bash
+cat values.yaml
 ```
 
 :::note alert
@@ -506,7 +536,10 @@ kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=50
 
 ## 4-1. OCINodeClass（ノードの作り方）
 
-```yaml:ocinodeclass.yaml
+2-4 で設定した環境変数が展開されます。
+
+```bash
+cat <<EOF > ocinodeclass.yaml
 apiVersion: oci.oraclecloud.com/v1beta1
 kind: OCINodeClass
 metadata:
@@ -533,19 +566,31 @@ spec:
     # ワーカーノード本体の VNIC
     primaryVnicConfig:
       subnetConfig:
-        subnetId: <worker-subnet-ocid>
-      # NSG を使わない場合はこのブロックごと削除
+        subnetId: ${WORKER_SUBNET_OCID}
       networkSecurityGroupConfigs:
-        - networkSecurityGroupId: <worker-nsg-ocid>
+        - networkSecurityGroupId: ${WORKER_NSG_OCID}
 
     # Pod 用のセカンダリ VNIC（VCN-Native では必須）
     secondaryVnicConfigs:
       - subnetConfig:
-          subnetId: <pod-subnet-ocid>   # ワーカーと同じ OCID でも可
-        ipCount: 16                      # 2 の累乗（最大 256）
+          subnetId: ${POD_SUBNET_OCID}
+        ipCount: 16
+EOF
 ```
 
-置き換えるのは `<worker-subnet-ocid>` / `<worker-nsg-ocid>` / `<pod-subnet-ocid>` の 3 つです。
+OCID が正しく展開されたか確認します。
+
+```bash
+cat ocinodeclass.yaml
+```
+
+:::note info
+**NSG を使わない場合**は、生成後にその 2 行を削除してください。
+
+```bash
+sed -i '/networkSecurityGroupConfigs/,+1d' ocinodeclass.yaml
+```
+:::
 
 適用します。
 
@@ -580,9 +625,10 @@ VCN-Native クラスタでこれを書き忘れると、ノードは起動して
 
 ## 4-2. NodePool（スケールの運用ルール）
 
-こちらは環境依存の値がないので、そのまま使えます。
+こちらは環境依存の値がないので、そのままコピペできます。変数展開が不要なので、`EOF` を**クォートして**います。
 
-```yaml:nodepool.yaml
+```bash
+cat <<'EOF' > nodepool.yaml
 apiVersion: karpenter.sh/v1
 kind: NodePool
 metadata:
@@ -618,9 +664,21 @@ spec:
 
   # 暴走防止の安全弁
   limits:
-    cpu: 16
-    memory: 64Gi
+    cpu: 8
+    memory: 32Gi
+EOF
 ```
+
+:::note info
+**`cat <<EOF` と `cat <<'EOF'` の使い分け**
+
+| 書き方 | 変数展開 | 使う場面 |
+| --- | --- | --- |
+| `<<EOF` | **する** | OCID などを埋め込むとき（`values.yaml` / `ocinodeclass.yaml`） |
+| `<<'EOF'` | **しない** | 変数が不要なとき（`nodepool.yaml` / `inflate.yaml`） |
+
+クォートしないと、YAML 内の `$` が意図せず展開されてしまうことがあります。**変数を使わないファイルはクォートする**のが安全です。
+:::
 
 ```bash
 kubectl apply -f nodepool.yaml
@@ -634,10 +692,18 @@ kubectl apply -f nodepool.yaml
 | `requirements`（instance-shape） | `E5.Flex` / `E4.Flex` | 使ってよいシェイプ候補 |
 | `disruption.consolidationPolicy` | `WhenEmptyOrUnderutilized` | 空 or 低使用率のノードを統合 |
 | `disruption.consolidateAfter` | `1m` | 1 分様子を見てから統合（チュートリアル用に短め） |
-| `limits.cpu` | `16` | この NodePool 全体で最大 16 CPU まで |
+| `limits.cpu` | `8` | この NodePool 全体で最大 8 CPU（＝4 OCPU）まで |
 
 :::note alert
 **`limits` は必ず入れてください。** 設定ミスや想定外の Pod 増加で、ノードが無制限に増えて課金が膨らむのを防ぐ安全弁です。
+
+値は**テナンシのサービス制限（クォータ）に合わせて**決めます。OCI のコンピュート制限は **AD ごと**に設定されているため、空きコア数を確認しておくと確実です。
+
+```bash
+oci limits resource-availability get --service-name compute --limit-name standard-e4-core-count --compartment-id "$CLUSTER_COMPARTMENT_ID" --availability-domain <availability-domain> --query 'data.{available:available,quota:"effective-quota-value",used:used}'
+```
+
+`1 OCPU = 2 vCPU` なので、**空きが 4 コアなら `limits.cpu` は `8`** が上限の目安です。ここがクォータを超えていると、Karpenter が NodeClaim を作っても**インスタンスを起動できず `Unknown` のまま滞留**します。
 :::
 
 ### 「選べる範囲」は 2 つのファイルの掛け算で決まる
@@ -717,7 +783,8 @@ kubectl get nodeclaims -w
 
 1 Pod で CPU 1 つを要求するダミー Deployment です。意図的にリソースを「膨らませて」ノード追加を誘発します。
 
-```yaml:inflate.yaml
+```bash
+cat <<'EOF' > inflate.yaml
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -740,6 +807,7 @@ spec:
             requests:
               cpu: "1"
               memory: "256Mi"
+EOF
 ```
 
 :::note warn
