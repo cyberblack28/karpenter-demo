@@ -994,15 +994,53 @@ kubectl scale deployment/inflate --replicas=1
 
 Karpenter の判断はログで確認できます。
 
+:::note warn
+**`consolidation` では grep できません。** Consolidation を実行するのは `disruption` コントローラーで、ログのメッセージは `disrupting node(s)`、判定理由は `Underutilized` / `Empty` です。「consolidation」という単語はログに出てこないので、次のワードで絞ってください。
+:::
+
 ```bash
-kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=50 | grep -i consolidat
+kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=200 --prefix | grep -Ei "disrupt|underutilized|empty|terminat"
 ```
 
-`disrupting node(s) via consolidation` のようなログが出ます。
+読むべきは `message` と `command` の 2 つです。実際の出力（長いので抜粋・整形）はこうなります。
+
+```json
+{
+  "message": "disrupting node(s)",
+  "controller": "disruption",
+  "command": "Underutilized/5b4abfe3-...: replace: nodepools=[default]: [10.0.10.41] -> [1 replacement] (savings: $0.04)",
+  "decision": "replace",
+  "disrupted-nodes":   [{ "instance-type": "VM.Standard.E4.Flex.2o.16g.1_1b" }],
+  "replacement-nodes": [{ "instance-types": "VM.Standard.E4.Flex.1o.8g.1_1b" }]
+}
+```
+
+`Underutilized` → `replace` で、**2 OCPU / 16 GB から 1 OCPU / 8 GB に small 化**されたことが読み取れます。この後は次の順序で進みます。
+
+| ログの `message` | 意味 |
+| --- | --- |
+| `created nodeclaim` | 先に**新しい（小さい）ノード**を作る |
+| `tainted node` | 旧ノードに `karpenter.sh/disrupted:NoSchedule` を付けて退避開始 |
+| `deleting oci instance for node claim` → `TerminateInstance success` | 旧インスタンスを終了 |
+| `deleted node` | Node オブジェクトを削除 |
+
+**新ノードが Ready になってから旧ノードに taint が付く**のがポイントです。インプレースのリサイズではないことが、ここで確認できます。
+
+:::note info
+インスタンスタイプ名の `2o.16g` / `1o.8g` は **KPO が `shapeConfigs` を名前に埋め込んでいる**ものです。`node.kubernetes.io/instance-type` を見るだけで、シェイプとサイズの両方が分かります。
+:::
 
 :::note info
 **削除は 1 台ずつ進むことがあります。**
 `disruption.budgets` を明示していないため、Karpenter のデフォルト（同時に 10%）が適用されます。台数が少ないと 1 台ずつ順番に削除されるので、同時に消えなくても正常です。
+:::
+
+:::note warn
+入れ替えの最中に次の `ERROR` が出ることがありますが、**無害**です。ノードの入れ替えでクラスタ内部のキャッシュが一時的に追いつかないだけで、処理はそのまま継続します。
+
+```
+"level":"ERROR","message":"cluster is waiting on sync for extended duration","controller":"disruption"
+```
 :::
 
 ## 6-3. 0 まで減らして全部片付く様子を見る
@@ -1026,13 +1064,25 @@ kubectl get nodes -L karpenter.sh/nodepool
 
 ## 6-4. 3 パターンのどれが見えるか
 
-| パターン | このチュートリアルでの見えやすさ | 操作 |
+| パターン | ログ上の見え方 | 主に起きる操作 |
 | --- | --- | --- |
-| ① 空ノードの削除 | ⭕ 確実 | `--replicas=0` |
-| ② Pod を寄せて削除 | ⭕ 見えやすい | `--replicas=1` |
-| ③ 小型化（置き換え） | △ 条件依存で狙いにくい | — |
+| ① 空ノードの削除 | `Empty/...: delete:`（`pod-count: 0`） | `--replicas=0` |
+| ② Pod を寄せて削除 | `Underutilized/...: delete:` | `--replicas=1` |
+| ③ 小型化（置き換え） | `Underutilized/...: replace:` | `--replicas=1` |
 
-③ は「既存ノードに空きがなく、かつ置き換えた方が安くなる」という条件が揃ったときにしか起きないため、意図的に再現するのは難しいです。
+本チュートリアルの `shapeConfigs` は **1 OCPU / 8 GB** と **2 OCPU / 16 GB** の 2 サイズを許可しているため、`--replicas=1` にすると **③ が起きやすい**設定になっています。筆者の環境では ③ → ① が連続して観測できました。
+
+```
+05:09:19  Underutilized/...: replace: [10.0.10.41] -> [1 replacement]   ← ③ 小型化
+05:14:11  deleted node 10.0.10.41
+05:14:35  Empty/...: delete: [10.0.10.86] (pod-count: 0)                ← ① 空ノード削除
+```
+
+③ で作られた小さいノード（`10.0.10.86`）が、その後 ① で消えています。退避された `inflate` Pod が既存ノードプール側の空きに載ったため、作ったばかりのノードが空になったからです。
+
+:::note info
+どのパターンが出るかは**既存ノードの空き・許可したシェイプのサイズ・Pod の requests** で決まるため、毎回同じ順番にはなりません。`command` の文字列（`Empty` / `Underutilized`、`delete` / `replace`）を読めば、そのときどれが起きたのか必ず判別できます。
+:::
 
 ---
 

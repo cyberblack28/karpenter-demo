@@ -54,11 +54,57 @@ NodePool の `consolidateAfter: 1m` の設定により、**約 1 分後** に統
 
 Karpenter の判断はログで確認できます。
 
+> **`consolidation` では grep できません。**
+> 実行主体は `disruption` コントローラーで、メッセージは `disrupting node(s)`、
+> 判定理由は `Underutilized` / `Empty` です。ログに「consolidation」は出てきません。
+
 ```bash
-kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=50 | grep -i consolidat
+kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=200 --prefix | grep -Ei "disrupt|underutilized|empty|terminat"
 ```
 
-`disrupting node(s) via consolidation` のようなログが出ます。
+読むのは `message` と `command` の 2 つだけでよいです。
+
+```json
+{
+  "message": "disrupting node(s)",
+  "command": "Underutilized/...: replace: nodepools=[default]: [10.0.10.41] -> [1 replacement] (savings: $0.04)",
+  "decision": "replace",
+  "disrupted-nodes":   [{ "instance-type": "VM.Standard.E4.Flex.2o.16g.1_1b" }],
+  "replacement-nodes": [{ "instance-types": "VM.Standard.E4.Flex.1o.8g.1_1b" }]
+}
+```
+
+その後の流れ（`message` を順に追う）:
+
+| `message` | 意味 |
+| --- | --- |
+| `created nodeclaim` | 先に新しい（小さい）ノードを作る |
+| `tainted node` | 旧ノードに `karpenter.sh/disrupted:NoSchedule` → 退避開始 |
+| `deleting oci instance for node claim` → `TerminateInstance success` | 旧インスタンス終了 |
+| `deleted node` | Node オブジェクト削除 |
+
+> インスタンスタイプ名の `2o.16g` / `1o.8g` は KPO が `shapeConfigs` を
+> 名前に埋め込んだものです。シェイプとサイズが一目で分かります。
+
+> **入れ替え中に出る `ERROR` は無害です。**
+> `"cluster is waiting on sync for extended duration"` はクラスタ内部キャッシュの
+> 一時的な遅れで、処理はそのまま継続します。デモ中に出ても慌てないでください。
+
+### どのパターンが出たかの見分け方
+
+| パターン | `command` の文字列 |
+| --- | --- |
+| ① 空ノードの削除 | `Empty/...: delete:`（`pod-count: 0`） |
+| ② Pod を寄せて削除 | `Underutilized/...: delete:` |
+| ③ 小型化（置き換え） | `Underutilized/...: replace:` |
+
+本シナリオの `shapeConfigs` は 1 OCPU/8 GB と 2 OCPU/16 GB の 2 サイズを許可しているため、
+`--replicas=1` では **③ が起きやすい**です。実測では ③ → ① が連続して観測できました。
+
+```
+05:09:19  Underutilized/...: replace: [10.0.10.41] -> [1 replacement]   ← ③
+05:14:35  Empty/...: delete: [10.0.10.86] (pod-count: 0)                ← ①
+```
 
 ## 3. 0 まで減らして「全部片付く」様子も見せる
 
@@ -78,6 +124,8 @@ kubectl get nodes -L karpenter.sh/nodepool
 - 「Pod を減らしただけで、**誰も手を動かさずに** ノードが減りました」
 - 「`consolidationPolicy: WhenEmptyOrUnderutilized` は、空だけでなく
   『使用率が低くて 1 台にまとめられる』ケースも統合します」
+- （`replace` が出たら）「**2 OCPU のノードを消して 1 OCPU のノードに作り替えました。**
+  インプレースのリサイズではなく、*新しく作ってから消す* のが Karpenter の流儀です」
 - 「起動＝速く、片付け＝自動。**必要な分だけ払う** を実現できます」
 
 > **補足：drain されたくない Pod がある場合**

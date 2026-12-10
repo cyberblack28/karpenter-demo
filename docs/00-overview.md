@@ -3,7 +3,8 @@
 ## Karpenter とは
 
 Karpenter（カーペンター）は、Kubernetes 向けの **ノードオートスケーラー**（ノードを自動で増減させる仕組み）です。
-CNCF プロジェクトで、もともと AWS で生まれましたが、現在は **各クラウド向けのプロバイダー** が提供されています。
+AWS が 2021 年に開発・OSS 化し、現在はベンダー中立の **Kubernetes SIG Autoscaling** のもとで開発されています。
+コア部分はクラウド非依存で、**各クラウド向けのプロバイダー** が実装を提供する構成です。
 
 OCI 向けが **Karpenter Provider for OCI（KPO）** で、Oracle 公式が提供・サポートしています（GA 済み）。
 
