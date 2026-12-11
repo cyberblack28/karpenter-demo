@@ -26,7 +26,7 @@
 
 | 項目 | 設定値 |
 | --- | --- |
-| タイトル | 【チュートリアル】OKE + Karpenter Provider for OCI (KPO) でワーカーノードを自動増減させる |
+| タイトル | OKE で学ぶ Karpenter 〜Karpenter Provider for OCI（KPO）入門〜 |
 | タグ | `OracleCloud` / `Kubernetes` / `OKE` / `OCI` / `Karpenter`（Qiita の上限は 5 個） |
 
 > qiita-cli を使う場合は、`public/` に配置したうえで `title` / `tags` などの front matter を
