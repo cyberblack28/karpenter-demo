@@ -193,9 +193,20 @@ karpenter コントローラー Pod  ← 実行者
 
 ## 1-5. 全体の構成
 
-このチュートリアルで作る構成です。**既存ノードプール**（karpenter コントローラーを動かす土台）と、**Karpenter が動的に作るノード**が併存する形になります。
+このチュートリアルで作る構成と、これから起きることの全体像です。**既存ノードプール**（karpenter コントローラーを動かす土台）と、**Karpenter が動的に作るノード**が併存する形になります。
 
-![KPO デモ概要：既存ノードプールと Karpenter 管理ノードプールの構成](https://raw.githubusercontent.com/cyberblack28/karpenter-demo/main/qiita/images/kpo-demo-overview.png)
+![OKE × Karpenter デモ概要：Pod の増減に応じてワーカーノードが自動で増減する流れ](https://raw.githubusercontent.com/cyberblack28/karpenter-demo/main/qiita/images/demo-overview.png)
+
+図中の ① 〜 ④ が、この記事で実際に手を動かす流れです。
+
+| | 内容 | 対応する章 |
+| --- | --- | --- |
+| ① | `kubectl scale` で Pod を増やし、載る場所がなく **Pending** になる | 5 章 |
+| ② | Karpenter が検知し、最適なシェイプを選んで **OCI API** を実行 | 5 章 |
+| ③ | インスタンスが **BYON としてクラスタに Join** し、Pod が Running に | 5 章 |
+| ④ | Pod を減らすと **Consolidation** で不要ノードを自動削除 | 6 章 |
+
+押さえておきたいのは次の 3 点です。
 
 - `karpenter` Namespace に **Karpenter Controller** が動く（既存ノードプール上）
 - `default` Namespace のアプリ Pod が増えると、**Karpenter 管理ノード**が追加される

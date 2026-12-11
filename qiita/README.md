@@ -34,15 +34,32 @@
 
 ## 記事中の図について
 
-本文の図は、**発表スライド（`karpenter.pptx`）からエクスポートした PNG 2 枚**と、
-**Mermaid／アスキーアート**の組み合わせです。
+本文の図は **PNG 2 枚**と、**Mermaid／アスキーアート**の組み合わせです。
 
 ### 埋め込み済みの画像
 
-| # | 掲載位置 | ファイル | 元スライド |
+| # | 掲載位置 | ファイル | 出自 |
 | --- | --- | --- | --- |
-| ① | 1-3「Consolidation とは」 | [images/consolidation-patterns.png](images/consolidation-patterns.png) | スライド **5** |
-| ② | 1-5「全体の構成」 | [images/kpo-demo-overview.png](images/kpo-demo-overview.png) | スライド **6** |
+| ① | 1-3「Consolidation とは」 | [images/consolidation-patterns.png](images/consolidation-patterns.png) | 発表スライド **5** からエクスポート |
+| ② | 1-5「全体の構成」 | [images/demo-overview.png](images/demo-overview.png) | [docs/images/demo-overview.svg](../docs/images/demo-overview.svg) から変換 |
+
+②は `docs/` 側の SVG が原本です。**SVG を修正したら PNG を再生成してください**
+（`raw.githubusercontent.com` は SVG を `text/plain` で返すため、SVG のままでは Qiita で表示されません）。
+
+```powershell
+& "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe" --headless=new --disable-gpu `
+  --user-data-dir="$env:TEMP\edge-svg2png" --hide-scrollbars --allow-file-access-from-files `
+  --default-background-color=FFFFFFFF --force-device-scale-factor=2 --window-size=1280,720 `
+  --virtual-time-budget=5000 --screenshot="qiita\images\demo-overview.png" `
+  "file:///<リポジトリの絶対パス>/wrap.html"
+```
+
+`wrap.html` は SVG を `<img>` で 1280×720 に固定表示するだけの HTML です
+（SVG ファイルを直接スクリーンショットすると失敗するため、ラッパーが必要）。
+出力は **2560×1440 / RGB（白背景）** になります。
+
+> `images/kpo-demo-overview.png`（スライド 6 由来）は②に差し替えたため、
+> 現在は本文から参照されていません。スライド側で使う可能性があるため残してあります。
 
 記事中では **`raw.githubusercontent.com` の URL で参照**しています。
 PNG は正しい content-type で配信されるため、**この本文をそのまま Qiita に貼れば画像も表示されます**
