@@ -1181,15 +1181,52 @@ Karpenter のノードは BYON で **OKE ノードプールには所属しない
 kubectl delete -f nodepool.yaml
 ```
 
-ノードが消えていくのを見届けます。
+:::note info
+**このコマンドはすぐには返ってきません。** NodePool には finalizer（`karpenter.sh/termination`）が付いており、**配下の NodeClaim がすべて撤収されるまで削除が完了しません**。ノードの退去とインスタンス終了を待つため、数分かかります。
+:::
+
+撤収できたかを確認します。
 
 ```bash
-kubectl get nodeclaims -w
+kubectl get nodepool,nodeclaims
 ```
 
-```bash
-kubectl get nodes -l karpenter.sh/nodepool -w
+`No resources found` と表示されれば完了です。
+
 ```
+No resources found
+```
+
+ノード側も確認します。
+
+```bash
+kubectl get nodes -L karpenter.sh/nodepool
+```
+
+`NODEPOOL` 列が空欄のノード（＝既存の OKE ノードプール）だけが残っていれば、Karpenter 管理ノードの撤収は完了です。
+
+:::note warn
+**`kubectl get nodeclaims -w` は使わないでください。**
+
+`-w`（watch）は**監視対象がゼロ件だと何も表示せずに待機します**。初期リストも出ないため、「撤収完了で空になった」のか「コマンドが固まった」のか区別できません。終了したかどうかを見たいだけなら、上の `-w` なしのコマンドを数回実行するのが確実です。
+
+経過を眺めたい場合は `watch` を使うと、ゼロ件でも表を描画してくれます。
+
+```bash
+watch -n 5 'kubectl get nodepool,nodeclaims 2>&1; echo; kubectl get nodes -L karpenter.sh/nodepool'
+```
+:::
+
+削除が進んでいるか止まっているか迷ったときは、`deletionTimestamp` を見ます。
+
+```bash
+kubectl get nodepool default -o jsonpath='{"deletionTimestamp: "}{.metadata.deletionTimestamp}{"\nfinalizers:        "}{.metadata.finalizers}{"\n"}'
+```
+
+| 結果 | 意味 |
+| --- | --- |
+| `NotFound` エラー | **削除完了** |
+| `deletionTimestamp` に日時が入っている | 削除処理中（NodeClaim の撤収待ち） |
 
 ## 7-3. OCINodeClass を削除
 
