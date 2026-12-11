@@ -36,15 +36,6 @@ kubectl get nodes -L karpenter.sh/nodepool
 `No resources found` が出て、`NODEPOOL` 列が空欄のノード（＝既存の OKE ノードプール）
 だけが残っていれば撤収完了です。
 
-> **⚠️ `kubectl get nodeclaims -w` は使わないこと。**
-> `-w`（watch）は**監視対象がゼロ件だと何も表示せずに待機します**。初期リストも出ないため、
-> 「撤収完了で空になった」のか「コマンドが固まった」のか区別できません。
-> 経過を眺めたいなら `watch` を使うと、ゼロ件でも表を描画してくれます。
->
-> ```bash
-> watch -n 5 'kubectl get nodepool,nodeclaims 2>&1; echo; kubectl get nodes -L karpenter.sh/nodepool'
-> ```
-
 進行中か止まっているか迷ったら `deletionTimestamp` を見ます。
 
 ```bash
