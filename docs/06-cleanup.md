@@ -22,12 +22,39 @@ NodePool を消すと、その NodePool が作ったノードもすべて片付�
 kubectl delete -f manifests/nodepool.yaml
 ```
 
-ノードが消えていくのを見届けます。
+> **このコマンドはすぐには返ってきません。**
+> NodePool には finalizer（`karpenter.sh/termination`）が付いており、
+> **配下の NodeClaim がすべて撤収されるまで削除が完了しません**。数分かかります。
+
+撤収できたかを確認します。
 
 ```bash
-kubectl get nodeclaims -w
-kubectl get nodes -l karpenter.sh/nodepool -w
+kubectl get nodepool,nodeclaims
+kubectl get nodes -L karpenter.sh/nodepool
 ```
+
+`No resources found` が出て、`NODEPOOL` 列が空欄のノード（＝既存の OKE ノードプール）
+だけが残っていれば撤収完了です。
+
+> **⚠️ `kubectl get nodeclaims -w` は使わないこと。**
+> `-w`（watch）は**監視対象がゼロ件だと何も表示せずに待機します**。初期リストも出ないため、
+> 「撤収完了で空になった」のか「コマンドが固まった」のか区別できません。
+> 経過を眺めたいなら `watch` を使うと、ゼロ件でも表を描画してくれます。
+>
+> ```bash
+> watch -n 5 'kubectl get nodepool,nodeclaims 2>&1; echo; kubectl get nodes -L karpenter.sh/nodepool'
+> ```
+
+進行中か止まっているか迷ったら `deletionTimestamp` を見ます。
+
+```bash
+kubectl get nodepool default -o jsonpath='{"deletionTimestamp: "}{.metadata.deletionTimestamp}{"\nfinalizers:        "}{.metadata.finalizers}{"\n"}'
+```
+
+| 結果 | 意味 |
+| --- | --- |
+| `NotFound` エラー | 削除完了 |
+| `deletionTimestamp` に日時あり | 削除処理中（NodeClaim の撤収待ち） |
 
 Karpenter 管理ノードが 0 になったのを確認してから次へ進みます。
 
