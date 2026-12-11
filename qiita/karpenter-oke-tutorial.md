@@ -992,7 +992,55 @@ kubectl scale deployment/inflate --replicas=1
 3. 不要になったノードの NodeClaim が削除され、**OCI インスタンスが終了**する
 4. ターミナル A からノードが消えていく
 
-Karpenter の判断はログで確認できます。
+### まずは Events を見る（おすすめ）
+
+Karpenter は判断の経緯を**ノードの Events に平文で書き出します**。JSON ログより圧倒的に読みやすいので、最初に見るべきはこちらです。
+
+```bash
+kubectl get nodes -l karpenter.sh/nodepool=default -o name | xargs -I{} sh -c 'echo "=== {} ==="; kubectl describe {} | sed -n "/^Events/,\$p"'
+```
+
+筆者の環境での実際の出力です。
+
+```
+Events:
+  Type     Reason                  Age    From       Message
+  ----     ------                  ----   ----       -------
+  Normal   DisruptionBlocked       23m    karpenter  Node isn't initialized
+  Normal   Unconsolidatable        21m    karpenter  Can't replace with a cheaper node
+  Normal   DisruptionBlocked       6m8s   karpenter  Node is nominated for a pending pod
+  Normal   ConsolidationCandidate  4m47s  karpenter  Consolidation candidate: replace: [10.0.10.247] -> [1 replacement] (savings: $0.04)
+  Normal   DisruptionTerminating   70s    karpenter  Disrupting Node: Underutilized
+  Warning  FailedDraining          70s    karpenter  Failed to drain node, 2 pods are waiting to be evicted
+  Normal   DisruptionBlocked       62s    karpenter  Node is deleting or marked for deletion
+```
+
+各イベントの意味はこうです。
+
+| Reason / Message | 意味 |
+| --- | --- |
+| `DisruptionBlocked: Node isn't initialized` | 起動直後でまだ対象外 |
+| `Unconsolidatable: Can't replace with a cheaper node` | **これ以上安くできない**（最適化済み） |
+| `DisruptionBlocked: Node is nominated for a pending pod` | Pending Pod の配置先に予約済みなので消せない |
+| `ConsolidationCandidate` | **削除候補に選ばれた**。`savings` に削減額が出る |
+| `DisruptionTerminating` | 実行開始。理由（`Underutilized` / `Empty`）が付く |
+| `DisruptionBlocked: Node is deleting or marked for deletion` | 削除処理が進行中 |
+
+`Unconsolidatable` → `ConsolidationCandidate` → `DisruptionTerminating` と**判断が変わっていく過程**が時系列で追えます。「なぜ今は消えないのか」が分からないときは、ここを見れば必ず理由が書いてあります。
+
+:::note warn
+**`Warning FailedDraining` が出ても失敗ではありません。**
+
+```
+Warning  FailedDraining  70s  karpenter  Failed to drain node, 2 pods are waiting to be evicted
+```
+
+退避は**リトライ前提**の処理で、1 回目で全 Pod を追い出せないとこの警告が出ます。上の例では 8 秒後に `Node is deleting or marked for deletion` へ進み、正常に削除されました。赤い `Warning` ですがデモ中に出ても問題ありません。
+:::
+
+### ログで詳細を追う
+
+Events で足りない場合はログを見ます。
 
 :::note warn
 **`consolidation` では grep できません。** Consolidation を実行するのは `disruption` コントローラーで、ログのメッセージは `disrupting node(s)`、判定理由は `Underutilized` / `Empty` です。「consolidation」という単語はログに出てこないので、次のワードで絞ってください。
@@ -1082,6 +1130,28 @@ kubectl get nodes -L karpenter.sh/nodepool
 
 :::note info
 どのパターンが出るかは**既存ノードの空き・許可したシェイプのサイズ・Pod の requests** で決まるため、毎回同じ順番にはなりません。`command` の文字列（`Empty` / `Underutilized`、`delete` / `replace`）を読めば、そのときどれが起きたのか必ず判別できます。
+:::
+
+## 6-5. Consolidation は一度で終わらない
+
+別の実行では、2 OCPU / 16 GB のノードが 1 OCPU / 8 GB に置き換わり、最終的にこうなりました。
+
+```
+$ kubectl get nodes -L karpenter.sh/nodepool
+NAME          STATUS   ROLES    AGE    VERSION   NODEPOOL
+10.0.10.170   Ready    node     23h    v1.36.4             ← 既存ノードプール
+10.0.10.44    Ready    <none>   4m6s   v1.36.4   default   ← Karpenter（1 OCPU / 8 GB）
+10.0.10.98    Ready    node     23h    v1.36.4             ← 既存ノードプール
+
+$ kubectl get nodeclaims
+NAME            TYPE                             CAPACITY    ZONE               NODE         READY   AGE
+default-p96q6   VM.Standard.E4.Flex.1o.8g.1_1b   on-demand   UK-LONDON-1-AD-2   10.0.10.44   True    5m45s
+```
+
+このとき**複数のノードが順番に入れ替わりました**。Karpenter は「一度統合したら終わり」ではなく、**条件が変わるたびに繰り返し最適化を試みます**。`Unconsolidatable: Can't replace with a cheaper node` が出るまで、安くできる余地を探し続けるイメージです。
+
+:::note info
+裏を返すと、Pod の増減が激しいワークロードではノードの入れ替えが頻発します。本番では `disruption.budgets` で同時に中断できる台数を制限したり、`consolidateAfter` を長めにして様子見の時間を増やしたりして調整します。
 :::
 
 ---

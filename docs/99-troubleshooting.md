@@ -248,10 +248,83 @@ OKE ノードは **cri-o の short-name モード** により、**完全修飾�
 
 ## Consolidation（統合）が起きない
 
+**まず Events を見ること。** 理由が必ず平文で書かれています。
+
+```bash
+kubectl get nodes -l karpenter.sh/nodepool=default -o name | xargs -I{} sh -c 'echo "=== {} ==="; kubectl describe {} | sed -n "/^Events/,\$p"'
+```
+
+| Event の Message | 原因と対処 |
+| --- | --- |
+| `Node isn't initialized` | 起動直後。数分待つ |
+| `Can't replace with a cheaper node` | **これ以上安くできない。正常** |
+| `Node is nominated for a pending pod` | Pending Pod の配置先に予約済み。その Pod が解決するまで消えない |
+| `Node is deleting or marked for deletion` | すでに削除処理中。待つ |
+| （何も出ない） | `consolidateAfter` 待ち、または NodePool の設定を確認 |
+
+設定側のチェックポイント:
+
 - `consolidateAfter` の時間だけ待つ（本デモは `1m`）。
 - `consolidationPolicy` が `WhenEmpty` だと「完全に空」でないと消えません。
   低使用率でも統合したいなら `WhenEmptyOrUnderutilized`。
 - 対象 Pod に `karpenter.sh/do-not-disrupt` や PDB が付いていないか。
+
+### `grep -i consolidat` ではログが引けない（★実際に遭遇した事例）
+
+Consolidation を実行するのは `disruption` コントローラーで、
+ログのメッセージは `disrupting node(s)`、判定理由は `Underutilized` / `Empty` です。
+**ログ中に「consolidation」という単語は出てきません。**
+
+```bash
+# ✗ 何もヒットしない
+kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=50 | grep -i consolidat
+
+# ○ これで引ける
+kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=200 --prefix | grep -Ei "disrupt|underutilized|empty|terminat"
+```
+
+### `Warning FailedDraining` は失敗ではない（★実際に遭遇した事例）
+
+```
+Warning  FailedDraining  70s  karpenter  Failed to drain node, 2 pods are waiting to be evicted
+```
+
+退避はリトライ前提の処理で、1 回目で全 Pod を追い出せないとこの警告が出ます。
+実測では 8 秒後に `Node is deleting or marked for deletion` へ進み、正常に削除されました。
+**赤い `Warning` ですが対処不要です。**
+
+本当に止まっている場合は、残っている Pod を確認します。
+
+```bash
+kubectl get pods -A -o wide --field-selector spec.nodeName=<退避中のノード名>
+```
+
+DaemonSet（`csi-oci-node` / `kube-proxy` / `proxymux-client` / `vcn-native-ip-cni`）**だけ**なら正常です。
+それ以外の Pod が残っている場合は PDB か `do-not-disrupt` を確認してください。
+
+### ノードが減るどころか増えた（★実際に遭遇した事例）
+
+パターン③（小型化）は **replace** なので、**必ず新しいノードを先に作ります**。
+
+```
+created nodeclaim        ← 新しい（小さい）ノードを作る
+  ↓
+tainted node             ← 新ノードが Ready になってから旧ノードに taint
+  ↓
+TerminateInstance        ← 旧インスタンス終了
+  ↓
+deleted node             ← Node オブジェクト削除
+```
+
+この途中で `kubectl get nodes` を見ると「増えた」ように見えます。
+数分待つと旧ノードが消えて差し引きで減るので、**異常ではありません**。
+入れ替え中かどうかは taint で判別できます。
+
+```bash
+kubectl get nodes -o custom-columns='NODE:.metadata.name,NODEPOOL:.metadata.labels.karpenter\.sh/nodepool,TAINTS:.spec.taints[*].key'
+```
+
+`karpenter.sh/disrupted` が付いているノードが、これから消えるノードです。
 
 ## 便利な確認コマンド集
 

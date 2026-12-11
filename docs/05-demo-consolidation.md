@@ -52,7 +52,46 @@ NodePool の `consolidateAfter: 1m` の設定により、**約 1 分後** に統
 3. 不要になったノードの NodeClaim が削除され、**OCI インスタンスが終了**
 4. ターミナルA からノードが消えていく
 
-Karpenter の判断はログで確認できます。
+### まず Events を見る（デモ中はこちらが読みやすい）
+
+Karpenter は判断の経緯を**ノードの Events に平文で**書き出します。
+スクリーンに出すなら JSON ログよりこちらです。
+
+```bash
+kubectl get nodes -l karpenter.sh/nodepool=default -o name | xargs -I{} sh -c 'echo "=== {} ==="; kubectl describe {} | sed -n "/^Events/,\$p"'
+```
+
+実測の出力:
+
+```
+Events:
+  Type     Reason                  Age    From       Message
+  Normal   DisruptionBlocked       23m    karpenter  Node isn't initialized
+  Normal   Unconsolidatable        21m    karpenter  Can't replace with a cheaper node
+  Normal   DisruptionBlocked       6m8s   karpenter  Node is nominated for a pending pod
+  Normal   ConsolidationCandidate  4m47s  karpenter  Consolidation candidate: replace: [10.0.10.247] -> [1 replacement] (savings: $0.04)
+  Normal   DisruptionTerminating   70s    karpenter  Disrupting Node: Underutilized
+  Warning  FailedDraining          70s    karpenter  Failed to drain node, 2 pods are waiting to be evicted
+  Normal   DisruptionBlocked       62s    karpenter  Node is deleting or marked for deletion
+```
+
+| Reason / Message | 意味 |
+| --- | --- |
+| `DisruptionBlocked: Node isn't initialized` | 起動直後でまだ対象外 |
+| `Unconsolidatable: Can't replace with a cheaper node` | これ以上安くできない（最適化済み） |
+| `DisruptionBlocked: Node is nominated for a pending pod` | Pending Pod の配置先に予約済み |
+| `ConsolidationCandidate` | 削除候補に選ばれた。`savings` に削減額 |
+| `DisruptionTerminating` | 実行開始（理由は `Underutilized` / `Empty`） |
+| `DisruptionBlocked: Node is deleting or marked for deletion` | 削除処理が進行中 |
+
+> **`Warning FailedDraining` は失敗ではありません。**
+> 退避はリトライ前提で、1 回目で全 Pod を追い出せないとこの警告が出ます。
+> 実測では 8 秒後に削除処理へ進みました。**デモ中に赤字が出ても慌てないこと。**
+> 事前に「これは出ます」と言っておくと安心です。
+
+> 「なぜ今は消えないのか」を聞かれたら、この Events を見せれば理由が必ず書いてあります。
+
+### ログで詳細を追う
 
 > **`consolidation` では grep できません。**
 > 実行主体は `disruption` コントローラーで、メッセージは `disrupting node(s)`、
@@ -105,6 +144,26 @@ kubectl logs -n karpenter -l app.kubernetes.io/name=karpenter --tail=200 --prefi
 05:09:19  Underutilized/...: replace: [10.0.10.41] -> [1 replacement]   ← ③
 05:14:35  Empty/...: delete: [10.0.10.86] (pod-count: 0)                ← ①
 ```
+
+### Consolidation は一度で終わらない
+
+実測では、複数のノードが順番に入れ替わり、最終的に 1 OCPU / 8 GB の 1 台に収束しました。
+
+```
+NAME          STATUS   ROLES    AGE    VERSION   NODEPOOL
+10.0.10.170   Ready    node     23h    v1.36.4             ← 既存ノードプール
+10.0.10.44    Ready    <none>   4m6s   v1.36.4   default   ← Karpenter（1 OCPU / 8 GB）
+10.0.10.98    Ready    node     23h    v1.36.4             ← 既存ノードプール
+```
+
+Karpenter は「一度統合したら終わり」ではなく、**条件が変わるたびに繰り返し最適化を試みます**。
+`Unconsolidatable: Can't replace with a cheaper node` が出るまで安くできる余地を探し続けます。
+
+> **トーク**: 「放っておくと**勝手に安くなり続けます**。
+> もう安くできないところまで来ると `Can't replace with a cheaper node` と言って止まります」
+
+> **本番での注意**: Pod の増減が激しいとノード入れ替えが頻発します。
+> `disruption.budgets` で同時中断台数を制限、`consolidateAfter` を長めにして調整します。
 
 ## 3. 0 まで減らして「全部片付く」様子も見せる
 
